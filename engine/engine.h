@@ -75,6 +75,7 @@ public:
     bool check(std::string& msg) const;
 
     uint64_t last_index() const { return last; }
+    bool has_user(uint32_t user) const { return find.count(user) != 0; }
     uint64_t last_id(uint32_t user) const;  // highest request id this user has used
     int64_t best_buy(int stock) const;   // 0 if there is none
     int64_t best_sell(int stock) const;  // 0 if there is none

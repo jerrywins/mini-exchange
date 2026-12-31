@@ -1,4 +1,6 @@
 // Saving, loading, hashing and checking the full engine state.
+#include <cassert>
+
 #include "engine.h"
 
 using namespace std;
@@ -6,10 +8,14 @@ using namespace std;
 static const uint64_t VERSION = 1;  // raise this when the format changes
 
 // Every number is stored as 8 bytes, lowest byte first, on every machine.
-static void put(vector<char>& buf, uint64_t x) {
-    char b[8];
-    for (int i = 0; i < 8; i++) b[i] = (char)(x >> (8 * i));
-    buf.insert(buf.end(), b, b + 8);
+// The buffer must be big enough already, see Engine::save.
+struct Writer {
+    char* p;
+};
+
+static inline void put(Writer& w, uint64_t x) {
+    for (int i = 0; i < 8; i++) w.p[i] = (char)(x >> (8 * i));
+    w.p += 8;
 }
 
 struct Reader {
@@ -31,7 +37,9 @@ struct Reader {
     }
 };
 
-static void put_order(vector<char>& buf, const Order& o) {
+static const size_t ORDER_BYTES = 9 * 8, EVENT_BYTES = 14 * 8;
+
+static void put_order(Writer& buf, const Order& o) {
     put(buf, o.u);
     put(buf, o.id);
     put(buf, o.stock);
@@ -57,7 +65,7 @@ static Order get_order(Reader& in) {
     return o;
 }
 
-static void put_event(vector<char>& buf, const Event& e) {
+static void put_event(Writer& buf, const Event& e) {
     put(buf, e.kind);
     put(buf, e.why);
     put(buf, e.user);
@@ -93,8 +101,16 @@ static Event get_event(Reader& in) {
     return e;
 }
 
-void Engine::save(vector<char>& buf) const {
-    buf.clear();
+void Engine::save(vector<char>& all) const {
+    // Work out the size first. Growing the buffer step by step would copy it many times.
+    size_t size = (5 + STOCKS + STOCKS * 2) * 8;
+    for (const User& a : users) {
+        size += (6 + STOCKS * 2) * 8 + (a.closed.size() + a.open.size()) * ORDER_BYTES;
+        for (const Result& x : a.results) size += 2 * 8 + x.events.size() * EVENT_BYTES;
+    }
+    all.resize(size);
+    Writer buf = {all.data()};
+
     put(buf, VERSION);
     put(buf, STOCKS);
     put(buf, last);
@@ -132,6 +148,7 @@ void Engine::save(vector<char>& buf) const {
             }
         }
     }
+    assert(buf.p == all.data() + all.size());
 }
 
 void Engine::clear() {

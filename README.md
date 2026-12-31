@@ -3,8 +3,9 @@
 A small stock exchange in C++20. The goal is a three-server exchange that loses no confirmed
 order when one server dies.
 
-**Done so far:** the matching engine, TCP server, client and load generator.
-**Next:** disk log and crash recovery, then Raft.
+**Done so far:** a complete single server: matching engine, TCP server, disk log, snapshots and
+crash recovery.
+**Next:** three servers with Raft.
 
 ## Build and test
 
@@ -23,7 +24,7 @@ Start the exchange:
 
 ```
 ./build/make_accounts 200 > accounts.txt
-./build/server accounts.txt 9000
+./build/server accounts.txt 9000 data
 ```
 
 Trade from two other terminals:
@@ -35,10 +36,19 @@ Trade from two other terminals:
 
 Type `sell 0 10 101` in one and `buy 0 5 101` in the other.
 
+Stop the server with Ctrl+C, or kill it, and start it again: everything is still there.
+To begin from zero, delete the `data` folder.
+
 Load test with 100 clients, 10,000 requests a second, for 10 seconds:
 
 ```
 bash scripts/load.sh 100 10000 10
+```
+
+Kill the server 1,000 times while clients trade (takes several minutes, try 50 first):
+
+```
+bash scripts/crash.sh 1000
 ```
 
 ## More checks
@@ -67,7 +77,8 @@ Speed tests:
 5. `tests/slow_engine.h`: the simple second engine
 6. `docs/messages.md`, then `server/message.cpp`: the network messages
 7. `server/server.cpp`: `run` first, then `read_from`, `run_batch` and `finish_round`
-8. `client/load.cpp`: why time is measured from when a request was due
+8. `docs/storage.md`, then `storage/store.cpp`: `append`, `open`, `replay`, `start_snapshot`
+9. `client/load.cpp`: why time is measured from when a request was due
 
 ## How it is tested
 
@@ -78,11 +89,12 @@ Speed tests:
 - Replaying a log, or loading a snapshot and continuing, must give the same state hash.
 - Network tests run a real server: 100 clients at once, broken and random bytes, reconnects,
   and a client that never reads.
+- A fake disk loses power at random moments, and the real server is killed with `kill -9`.
 
 ## Known limits
 
-- Nothing is saved to disk yet, so stopping the server loses all trades.
+- One server only, so a broken disk loses everything. Raft fixes this in the next stage.
 - Messages, including login tokens, are not encrypted.
 - Order book is a sorted map with a list at each price. Simple first, faster later.
-- `save` copies the whole state, so a snapshot pauses the engine for a moment.
+- While a snapshot is written, it competes with the log for the disk, so some replies are slower.
 - Reused request ids return the first result only for the last 1,000 requests of a user.

@@ -6,21 +6,25 @@
 #include <vector>
 
 #include "../engine/engine.h"
+#include "../storage/store.h"
 #include "accounts.h"
 #include "message.h"
 #include "net.h"
 
 // The TCP gateway. Each round it:
 //   1. reads from every socket that has data and collects the requests,
-//   2. gives the whole batch to the engine, in the order it arrived,
-//   3. sends the replies.
-// In the next stage, one disk sync goes between 1 and 2 and covers the whole batch.
+//   2. saves the whole batch to disk with one sync,
+//   3. gives it to the engine, in the order it arrived,
+//   4. sends the replies.
+// While the disk is busy, new requests wait in the sockets and form the next batch. So
+// a slow disk makes the batches bigger, not the server slower.
 //
-// For now one thread does everything, so there are no locks.
+// One thread does all of this, so there are no locks.
 
 class Server {
 public:
-    Server(Engine& e, const Tokens& t) : eng(e), tokens(t) {}
+    // Without a store nothing is saved.
+    Server(Engine& e, const Tokens& t, Store* s = nullptr) : eng(e), tokens(t), store(s) {}
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
@@ -30,7 +34,9 @@ public:
     int port() const { return my_port; }
     void run(const std::atomic<bool>& stop);
 
-    long done = 0;  // requests handled
+    long done = 0;     // requests handled
+    long batches = 0;  // disk writes
+    bool disk_failed = false;
 
 private:
     typedef std::chrono::steady_clock Clock;
@@ -61,6 +67,7 @@ private:
 
     Engine& eng;
     const Tokens& tokens;
+    Store* store;
     Poller poller;
     int listen_fd = -1;
     int my_port = 0;

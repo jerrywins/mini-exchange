@@ -2,3 +2,6 @@ build*/
 *.tmp
 .vscode/
 accounts.txt
+data/
+crash-data.*
+load-data.*

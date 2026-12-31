@@ -49,7 +49,7 @@ bool Server::start(const string& host, int port, string& msg) {
 
 void Server::run(const atomic<bool>& stop) {
     vector<Ready> ready;
-    while (!stop) {
+    while (!stop && !disk_failed) {
         poller.wait(100, ready);
         bool new_clients = false;
         for (const Ready& r : ready) {
@@ -65,6 +65,7 @@ void Server::run(const atomic<bool>& stop) {
             // Writing happens for everyone in finish_round.
         }
         run_batch();
+        if (disk_failed) return;  // send nothing more
         finish_round();
         if (new_clients) accept_all();
     }
@@ -122,6 +123,7 @@ void Server::login(Conn& c, uint32_t user, const string& token) {
 
     // Finish what the user's old connection sent, so the last id is right.
     run_batch();
+    if (disk_failed) return;
     Conn* old = online_conn(user);
     if (old) {
         flush(*old);
@@ -134,6 +136,18 @@ void Server::login(Conn& c, uint32_t user, const string& token) {
 }
 
 void Server::run_batch() {
+    if (batch.empty() || disk_failed) return;
+    if (store) {
+        uint64_t ms = (uint64_t)chrono::duration_cast<chrono::milliseconds>(
+                          chrono::system_clock::now().time_since_epoch()).count();
+        // Nobody may get a reply before this has finished.
+        if (!store->append(eng.last_index() + 1, batch, ms)) {
+            disk_failed = true;
+            return;
+        }
+    }
+    batches++;
+
     vector<Event> events;
     for (const Request& r : batch) {
         eng.apply(eng.last_index() + 1, r, events);
@@ -146,6 +160,7 @@ void Server::run_batch() {
         if (c) put_number(c->out, MSG_DONE, r.id);
     }
     batch.clear();
+    if (store && !store->after_batch(eng)) disk_failed = true;
 }
 
 Server::Conn* Server::online_conn(uint32_t user) {
