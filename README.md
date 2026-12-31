@@ -1,0 +1,88 @@
+# Mini Stock Exchange
+
+A small stock exchange in C++20. The goal is a three-server exchange that loses no confirmed
+order when one server dies.
+
+**Done so far:** the matching engine, TCP server, client and load generator.
+**Next:** disk log and crash recovery, then Raft.
+
+## Build and test
+
+Works on Linux and Mac. Needs a C++20 compiler, CMake and git. The first build downloads
+GoogleTest.
+
+```
+cmake -B build
+cmake --build build -j
+./build/tests
+```
+
+## Try it
+
+Start the exchange:
+
+```
+./build/make_accounts 200 > accounts.txt
+./build/server accounts.txt 9000
+```
+
+Trade from two other terminals:
+
+```
+./build/client 127.0.0.1 9000 1 token-1
+./build/client 127.0.0.1 9000 2 token-2
+```
+
+Type `sell 0 10 101` in one and `buy 0 5 101` in the other.
+
+Load test with 100 clients, 10,000 requests a second, for 10 seconds:
+
+```
+bash scripts/load.sh 100 10000 10
+```
+
+## More checks
+
+Find memory errors (use `-DSAN=thread` for thread races):
+
+```
+cmake -B build-san -DSAN=address,undefined
+cmake --build build-san -j
+./build-san/tests
+```
+
+Speed tests:
+
+```
+./build/bench_engine
+./build/bench_fsync ~
+```
+
+## Read the code in this order
+
+1. `engine/types.h`: requests, events and limits
+2. `tests/test_engine.cpp`: every trading rule as a short example
+3. `engine/engine.h`, then `engine/engine.cpp`: `apply`, `new_order`, `match`, `cancel`
+4. `engine/state.cpp`: save, load and `check`, which tests all the money rules
+5. `tests/slow_engine.h`: the simple second engine
+6. `docs/messages.md`, then `server/message.cpp`: the network messages
+7. `server/server.cpp`: `run` first, then `read_from`, `run_batch` and `finish_round`
+8. `client/load.cpp`: why time is measured from when a request was due
+
+## How it is tested
+
+- Hand-written tests for each trading rule.
+- Random requests go to two engines written in different ways. Every event must be equal.
+  The same seed always gives the same requests, so a failure can be repeated.
+- All money rules are recalculated from scratch during the random tests.
+- Replaying a log, or loading a snapshot and continuing, must give the same state hash.
+- Network tests run a real server: 100 clients at once, broken and random bytes, reconnects,
+  and a client that never reads.
+
+## Known limits
+
+- Nothing is saved to disk yet, so stopping the server loses all trades.
+- Messages, including login tokens, are not encrypted.
+- Order book is a sorted map with a list at each price. Simple first, faster later.
+- `save` copies the whole state, so a snapshot pauses the engine for a moment.
+- Reused request ids return the first result only for the last 1,000 requests of a user.

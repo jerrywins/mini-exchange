@@ -1,0 +1,28 @@
+name: tests
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-latest, flags: "", ops: 1000000 }
+          - { name: mac, os: macos-latest, flags: "", ops: 1000000 }
+          - { name: linux-with-poll, os: ubuntu-latest, flags: "-DUSE_POLL=ON", ops: 100000 }
+          - { name: memory-errors, os: ubuntu-latest, flags: "-DSAN=address,undefined", ops: 200000 }
+          - { name: thread-races, os: ubuntu-latest, flags: "-DSAN=thread", ops: 100000 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Let the thread checker work on newer Linux kernels
+        if: matrix.name == 'thread-races'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake -B build ${{ matrix.flags }}
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure
+        env:
+          OPS: ${{ matrix.ops }}
+      - name: Short load test
+        run: bash scripts/load.sh 100 2000 5
