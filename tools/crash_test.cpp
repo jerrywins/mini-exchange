@@ -22,7 +22,7 @@
 
 #include "../client/client.h"
 #include "../server/accounts.h"
-#include "../storage/store.h"
+#include "../raft/node.h"
 
 using namespace std;
 
@@ -230,11 +230,12 @@ int main(int argc, char** argv) {
     // Read the files once more without the server.
     RealDisk disk;
     Engine eng;
-    Store store(disk);
+    Node node(0, 1, disk);
     string msg;
-    if (!disk.open(dir + "/data", msg) || !store.open(eng, msg)) return !fail(msg);
+    if (!disk.open(dir + "/data", msg) || !node.open(eng, msg)) return !fail(msg);
+    if (!node.settle()) return !fail("cannot write");
     vector<string> files;
-    if (!disk.list(files) || files.size() > 8) return !fail("old files are not cleaned up");
+    if (!disk.list(files) || files.size() > 9) return !fail("old files are not cleaned up");
     for (auto& t : all) {
         if (eng.last_id(t->user) < t->sure) return !fail("a confirmed request is missing from the files");
     }

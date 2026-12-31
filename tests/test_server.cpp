@@ -46,6 +46,8 @@ class ServerTest : public testing::Test {
 protected:
     Engine eng;
     Tokens tokens;
+    NoDisk disk;
+    unique_ptr<Node> node;
     unique_ptr<Server> srv;
     atomic<bool> stop{false};
     thread th;
@@ -58,8 +60,11 @@ protected:
             t.resize(TOKEN_LEN, '\0');
             tokens[u] = t;
         }
-        srv.reset(new Server(eng, tokens));
         string msg;
+        node.reset(new Node(0, 1, disk, UINT64_MAX));
+        ASSERT_TRUE(node->open(eng, msg)) << msg;
+        ASSERT_TRUE(node->settle());
+        srv.reset(new Server(eng, tokens, *node));
         ASSERT_TRUE(srv->start("127.0.0.1", 0, msg)) << msg;
         port = srv->port();
         th = thread(&Server::run, srv.get(), cref(stop));
@@ -165,7 +170,7 @@ TEST_F(ServerTest, BrokenMessagesCloseTheConnection) {
     ASSERT_TRUE(c.open("127.0.0.1", port));
     expect_closed(c, order);
     halt();
-    EXPECT_EQ(eng.last_index(), 0u);
+    EXPECT_EQ(eng.last_index(), 1u);  // only the empty first entry
 }
 
 TEST_F(ServerTest, MessageCanArriveOneByteAtATime) {
@@ -289,7 +294,7 @@ TEST_F(ServerTest, HundredClientsTradeAtOnce) {
     for (thread& t : ts) t.join();
     EXPECT_EQ(good, 100);
     halt();
-    EXPECT_EQ(eng.last_index(), 100u * 500u);  // nothing lost, nothing twice
+    EXPECT_EQ(eng.last_index(), 1 + 100u * 500u);  // nothing lost, nothing twice
 }
 
 TEST(Message, EventsSurviveTheTrip) {

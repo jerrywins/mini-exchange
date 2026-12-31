@@ -25,6 +25,20 @@ public:
     virtual bool sync_names() = 0;
 };
 
+// Saves nothing. For a server without a data folder.
+class NoDisk : public Disk {
+public:
+    bool list(std::vector<std::string>& names) override { names.clear(); return true; }
+    bool read(const std::string&, std::string&) override { return false; }
+    bool append(const std::string&, const std::string&) override { return true; }
+    bool sync(const std::string&) override { return true; }
+    bool cut(const std::string&, size_t) override { return true; }
+    bool write_file(const std::string&, const std::string&, const std::vector<char>&) override { return true; }
+    bool rename(const std::string&, const std::string&) override { return true; }
+    bool remove(const std::string&) override { return true; }
+    bool sync_names() override { return true; }
+};
+
 class RealDisk : public Disk {
 public:
     ~RealDisk() override;

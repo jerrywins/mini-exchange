@@ -3,9 +3,9 @@
 A small stock exchange in C++20. The goal is a three-server exchange that loses no confirmed
 order when one server dies.
 
-**Done so far:** a complete single server: matching engine, TCP server, disk log, snapshots and
-crash recovery.
-**Next:** three servers with Raft.
+**Done so far:** a complete single server with a disk log, snapshots and crash recovery. The Raft
+algorithm is finished and tested in a simulator.
+**Next:** connect three real servers over the network.
 
 ## Build and test
 
@@ -78,7 +78,9 @@ Speed tests:
 6. `docs/messages.md`, then `server/message.cpp`: the network messages
 7. `server/server.cpp`: `run` first, then `read_from`, `run_batch` and `finish_round`
 8. `docs/storage.md`, then `storage/store.cpp`: `append`, `open`, `replay`, `start_snapshot`
-9. `client/load.cpp`: why time is measured from when a request was due
+9. `docs/raft.md`, then `raft/raft.cpp`: `campaign`, `on_vote_ask`, `on_append`, `advance_commit`
+10. `tests/sim.h`: `round`, `make_trouble` and `check`
+11. `client/load.cpp`: why time is measured from when a request was due
 
 ## How it is tested
 
@@ -89,11 +91,13 @@ Speed tests:
 - Replaying a log, or loading a snapshot and continuing, must give the same state hash.
 - Network tests run a real server: 100 clients at once, broken and random bytes, reconnects,
   and a client that never reads.
+- A simulator runs groups of 3 and 5 Raft servers through crashes, power cuts, lost messages
+  and network splits. Any failure can be repeated from its seed.
 - A fake disk loses power at random moments, and the real server is killed with `kill -9`.
 
 ## Known limits
 
-- One server only, so a broken disk loses everything. Raft fixes this in the next stage.
+- Raft is not connected to the network yet, so a broken disk still loses everything.
 - Messages, including login tokens, are not encrypted.
 - Order book is a sorted map with a list at each price. Simple first, faster later.
 - While a snapshot is written, it competes with the log for the disk, so some replies are slower.

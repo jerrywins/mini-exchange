@@ -28,6 +28,7 @@ jobs:
       - run: ctest --test-dir build --output-on-failure
         env:
           OPS: ${{ matrix.ops }}
+          RAFT_RUNS: ${{ github.event_name == 'schedule' && 300 || 60 }}
       - name: Short load test
         run: bash scripts/load.sh 100 2000 5
       - name: Kill the server again and again

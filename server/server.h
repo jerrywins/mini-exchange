@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "../engine/engine.h"
-#include "../storage/store.h"
+#include "../raft/node.h"
 #include "accounts.h"
 #include "message.h"
 #include "net.h"
@@ -23,8 +23,8 @@
 
 class Server {
 public:
-    // Without a store nothing is saved.
-    Server(Engine& e, const Tokens& t, Store* s = nullptr) : eng(e), tokens(t), store(s) {}
+    // `n` must be open already. For now it must be a group of one.
+    Server(Engine& e, const Tokens& t, Node& n) : eng(e), tokens(t), node(n) {}
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
@@ -35,7 +35,6 @@ public:
     void run(const std::atomic<bool>& stop);
 
     long done = 0;     // requests handled
-    long batches = 0;  // disk writes
     bool disk_failed = false;
 
 private:
@@ -67,7 +66,7 @@ private:
 
     Engine& eng;
     const Tokens& tokens;
-    Store* store;
+    Node& node;
     Poller poller;
     int listen_fd = -1;
     int my_port = 0;

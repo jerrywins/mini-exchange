@@ -137,30 +137,29 @@ void Server::login(Conn& c, uint32_t user, const string& token) {
 
 void Server::run_batch() {
     if (batch.empty() || disk_failed) return;
-    if (store) {
-        uint64_t ms = (uint64_t)chrono::duration_cast<chrono::milliseconds>(
-                          chrono::system_clock::now().time_since_epoch()).count();
-        // Nobody may get a reply before this has finished.
-        if (!store->append(eng.last_index() + 1, batch, ms)) {
-            disk_failed = true;
-            return;
-        }
-    }
-    batches++;
+    for (const Request& r : batch) node.propose(r);
+    batch.clear();
 
-    vector<Event> events;
-    for (const Request& r : batch) {
-        eng.apply(eng.last_index() + 1, r, events);
+    // Nobody may get a reply before save has finished.
+    vector<Msg> msgs;
+    node.begin(msgs);
+    if (!node.save(msgs)) {
+        disk_failed = true;
+        return;
+    }
+    Applied a;
+    while (node.next(a)) {
+        const Request& r = a.entry.r;
+        if (r.kind == NOOP) continue;
         done++;
-        for (const Event& e : events) {
+        for (const Event& e : a.events) {
             Conn* c = online_conn(e.user);
             if (c) put_event(c->out, e);
         }
         Conn* c = online_conn(r.user);
         if (c) put_number(c->out, MSG_DONE, r.id);
     }
-    batch.clear();
-    if (store && !store->after_batch(eng)) disk_failed = true;
+    if (!node.finish()) disk_failed = true;
 }
 
 Server::Conn* Server::online_conn(uint32_t user) {

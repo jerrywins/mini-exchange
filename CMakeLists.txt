@@ -28,8 +28,11 @@ add_library(engine engine/engine.cpp engine/state.cpp)
 add_library(storage storage/disk.cpp storage/store.cpp)
 target_link_libraries(storage engine Threads::Threads)
 
+add_library(raft raft/raft.cpp raft/node.cpp)
+target_link_libraries(raft storage)
+
 add_library(net server/message.cpp server/net.cpp server/accounts.cpp server/server.cpp client/client.cpp)
-target_link_libraries(net storage)
+target_link_libraries(net raft)
 
 add_executable(server server/main.cpp)
 target_link_libraries(server net)
@@ -53,7 +56,7 @@ set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
 enable_testing()
-add_executable(tests tests/test_engine.cpp tests/test_random.cpp tests/test_server.cpp tests/test_store.cpp)
+add_executable(tests tests/test_engine.cpp tests/test_random.cpp tests/test_server.cpp tests/test_store.cpp tests/test_raft.cpp)
 target_link_libraries(tests net gtest_main Threads::Threads)
 include(GoogleTest)
 gtest_discover_tests(tests)

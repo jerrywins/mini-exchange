@@ -11,13 +11,17 @@ same id, and it takes effect once.
 
 | File | Holds |
 |---|---|
-| `log-N` | Requests from position N on, in batches |
+| `log-K` | Entries in batches. K counts the files |
 | `snap-N` | The full state after position N |
+| `vote` | The Raft term, and who got this server's vote |
 | `lock` | Stops two servers from using the same folder |
 
-Each batch starts with 40 bytes, lowest byte first: mark `MXB1` (4), checksum (4), body
-size (4), Raft term (8, not used yet), first position (8), time (8), count (4). The checksum
-covers everything after itself.
+Each batch starts with 32 bytes, lowest byte first: mark `MXB2` (4), checksum (4), body size
+(4), first position (8), time (8), count (4). The checksum covers everything after itself. Each
+entry has its Raft term (8) and the request (41).
+
+Nothing in a log is ever edited. A batch that starts at position N replaces everything from N
+on. An empty batch means: start over here and ignore everything before it.
 
 ## Why batches and not single orders
 
@@ -43,10 +47,11 @@ test found that problem.
 
 ## Restart
 
-1. Load the newest snapshot that is not damaged.
-2. Replay the log after it. A gap or damage in the middle stops the start.
-3. Check all money rules.
-4. Sync what was read, because it may not be safe on disk yet.
+1. Read the vote, then load the newest snapshot that is not damaged. This checks all money rules.
+2. Read the log after it. A gap or damage in the middle stops the start.
+3. Sync what was read, because it may not be safe on disk yet.
+4. Raft finds out which of these entries are committed, and the engine handles those. A single
+   server is its own majority, so for it that is all of them.
 
 ## If the disk reports an error
 
@@ -62,4 +67,3 @@ lost data.
 ## Known limits
 
 - Damage to the very last batch looks the same as a batch cut off by a crash.
-- With one server, losing the disk means losing everything. Raft fixes this.

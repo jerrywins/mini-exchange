@@ -99,6 +99,12 @@ public:
 
     std::string& raw(const std::string& name) { return names[name]->now; }  // to damage a file
 
+    // Puts a file there, as if deleting it had never reached the disk.
+    void bring_back(const std::string& name, const std::string& data) {
+        write_file(name, data, std::vector<char>());
+        sync_names();
+    }
+
 private:
     struct File {
         std::string now, safe;

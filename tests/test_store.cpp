@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 
-#include "../storage/store.h"
+#include "../raft/node.h"
 #include "fake_disk.h"
 #include "random_orders.h"
 
@@ -15,28 +15,51 @@ static void add_users(Engine& e) {
     for (uint32_t u = 1; u <= USERS; u++) e.add_user(u, 5000000, vector<int64_t>(STOCKS, 300));
 }
 
-// Sends random batches to an engine with a store.
+// One server on its own, fed with random batches.
 struct Runner {
     Engine eng;
-    Store store;
+    Node node;
+    Store& store;
     vector<Request>& log;  // everything ever handed to the disk, position i+1 at i
+    uint64_t found = 0;    // last position on the disk when it was opened
     uint64_t sure = 0;     // last position a client could have a reply for
 
-    Runner(Disk& d, uint64_t every, vector<Request>& l) : store(d, every, false), log(l) { add_users(eng); }
+    Runner(Disk& d, uint64_t every, vector<Request>& l) : node(0, 1, d, every, false), store(node.store), log(l) {
+        add_users(eng);
+    }
+
+    // False if the files are not usable or the disk fails, see `opened`.
+    bool open(string& msg) {
+        opened = node.open(eng, msg);
+        if (!opened) return false;
+        found = node.raft.last_index() - 1;  // without the new empty entry
+        enough = found <= log.size();
+        log.resize(found);
+        log.push_back(Request());
+        return settle();
+    }
+
+    bool settle() {
+        vector<Msg> none;
+        Applied a;
+        node.begin(none);
+        if (!node.save(none)) return false;
+        while (node.next(a)) {
+        }
+        sure = eng.last_index();  // replies go out here
+        return node.finish();
+    }
 
     bool step(RandomOrders& gen) {
-        vector<Request> batch;
         int n = 1 + gen.pick(40);
-        uint64_t first = eng.last_index() + 1;
-        for (int i = 0; i < n; i++) batch.push_back(gen.next());
-        log.resize(first - 1);  // unconfirmed requests that were lost
-        log.insert(log.end(), batch.begin(), batch.end());
-        if (!store.append(first, batch, 0)) return false;
-        vector<Event> out;
-        for (const Request& r : batch) eng.apply(eng.last_index() + 1, r, out);
-        sure = eng.last_index();  // replies go out here
-        return store.after_batch(eng);
+        for (int i = 0; i < n; i++) {
+            log.push_back(gen.next());
+            node.propose(log.back());
+        }
+        return settle();
     }
+
+    bool opened = false, enough = false;
 };
 
 static uint64_t hash_of(const vector<Request>& log, uint64_t n) {
@@ -61,19 +84,21 @@ TEST(Store, PowerLossNeverLosesAConfirmedOrder) {
             disk.ops_left = gen.pick(life % 3 == 2 ? 6 : 60);
             Runner r(disk, 100, log);
             string msg;
-            bool up = r.store.open(r.eng, msg);
-            if (up) {
-                uint64_t got = r.eng.last_index();
-                ASSERT_GE(got, sure) << "confirmed orders lost, seed " << seed << " life " << life;
-                ASSERT_LE(got, log.size()) << "seed " << seed;
-                ASSERT_EQ(r.eng.hash(), hash_of(log, got)) << "wrong state, seed " << seed << " life " << life;
+            size_t tried = log.size();
+            bool up = r.open(msg);
+            if (r.opened) {
+                ASSERT_GE(r.found, sure) << "confirmed orders lost, seed " << seed << " life " << life;
+                ASSERT_TRUE(r.enough) << "seed " << seed;
                 torn += r.store.dropped > 0;
-                lost_unconfirmed += got < log.size();
-                sure = got;
+                lost_unconfirmed += r.found < tried;
+                sure = r.found;
+            }
+            if (up) {
+                ASSERT_EQ(r.eng.hash(), hash_of(log, r.eng.last_index())) << "seed " << seed << " life " << life;
                 while (r.step(gen)) {
                 }
-                sure = max(sure, r.sure);
             }
+            sure = max(sure, r.sure);
             // The only reason to stop is the power. Never "damaged file".
             ASSERT_FALSE(disk.power) << msg << ", seed " << seed << " life " << life;
             if (gen.pick(3) == 0) {
@@ -91,13 +116,12 @@ TEST(Store, PowerLossNeverLosesAConfirmedOrder) {
 }
 
 // Fills a disk with some batches and a few snapshots.
-static uint64_t fill(FakeDisk& disk, vector<Request>& log) {
+static void fill(FakeDisk& disk, vector<Request>& log) {
     RandomOrders gen(9, USERS);
     Runner r(disk, 300, log);
     string msg;
-    EXPECT_TRUE(r.store.open(r.eng, msg)) << msg;
+    EXPECT_TRUE(r.open(msg)) << msg;
     while (r.eng.last_index() < 1000) EXPECT_TRUE(r.step(gen));
-    return r.eng.hash();
 }
 
 static vector<string> files(FakeDisk& disk, const string& kind) {
@@ -126,28 +150,29 @@ TEST(Store, LongLogIsShortenedAtStart) {
     string msg;
     {
         Runner r(disk, 1000000, log);
-        ASSERT_TRUE(r.store.open(r.eng, msg));
+        ASSERT_TRUE(r.open(msg));
         while (r.eng.last_index() < 1000) ASSERT_TRUE(r.step(gen));
     }
     Runner a(disk, 300, log), b(disk, 300, log);
-    ASSERT_TRUE(a.store.open(a.eng, msg)) << msg;
+    ASSERT_TRUE(a.open(msg)) << msg;
     EXPECT_GE(a.store.replayed, 1000u);
-    ASSERT_TRUE(b.store.open(b.eng, msg)) << msg;
-    EXPECT_EQ(b.store.replayed, 0u);
-    EXPECT_EQ(a.eng.hash(), b.eng.hash());
+    ASSERT_TRUE(b.open(msg)) << msg;
+    EXPECT_LE(b.store.replayed, 1u);
+    EXPECT_EQ(b.eng.hash(), hash_of(log, b.eng.last_index()));
 }
 
 TEST(Store, DamagedSnapshotUsesTheOlderOne) {
     FakeDisk disk(1);
     vector<Request> log;
-    uint64_t want = fill(disk, log);
+    fill(disk, log);
     string& data = disk.raw(files(disk, "snap").back());
     data[data.size() / 2] ^= 1;
     Runner r(disk, 300, log);
     string msg;
-    ASSERT_TRUE(r.store.open(r.eng, msg)) << msg;
+    ASSERT_TRUE(r.open(msg)) << msg;
     EXPECT_NE(r.store.warning, "");
-    EXPECT_EQ(r.eng.hash(), want);
+    EXPECT_EQ(r.eng.hash(), hash_of(log, r.eng.last_index()));
+    EXPECT_GT(r.eng.last_index(), 1000u);
 }
 
 TEST(Store, DamageInTheMiddleIsNotHidden) {
@@ -161,7 +186,7 @@ TEST(Store, DamageInTheMiddleIsNotHidden) {
         disk.raw(logs[logs.size() - back])[60] ^= 1;
         Runner r(disk, 300, log);
         string msg;
-        EXPECT_FALSE(r.store.open(r.eng, msg));
+        EXPECT_FALSE(r.open(msg));
         EXPECT_NE(msg.find("damaged"), string::npos) << msg;
     }
 }
@@ -173,7 +198,7 @@ TEST(Store, MissingFilesAreNotHidden) {
     fill(a, log);
     for (const string& s : files(a, "snap")) a.remove(s);
     Runner x(a, 300, log);
-    EXPECT_FALSE(x.store.open(x.eng, msg));
+    EXPECT_FALSE(x.open(msg));
 
     // The newer snapshot is damaged and the log it would need is gone.
     FakeDisk b(1);
@@ -183,7 +208,71 @@ TEST(Store, MissingFilesAreNotHidden) {
     ASSERT_EQ(logs.size(), 2u);
     b.remove(logs[0]);
     Runner y(b, 300, log);
-    EXPECT_FALSE(y.store.open(y.eng, msg));
+    EXPECT_FALSE(y.open(msg));
+}
+
+static vector<Entry> entries(size_t n, uint64_t term) {
+    Entry e;
+    e.term = term;
+    return vector<Entry>(n, e);
+}
+
+// A server with entries 1 to 150 from term 1 is too far behind. It gets a snapshot of
+// position 100 from term 5. Its own entries were wrong.
+struct Replaced {
+    FakeDisk disk;
+    string old_log;
+
+    Replaced() : disk(1) {
+        Engine e, state;
+        add_users(e);
+        add_users(state);
+        Store s(disk, 1000000, false);
+        Saved saved;
+        string msg;
+        EXPECT_TRUE(s.open(e, saved, msg));
+        EXPECT_TRUE(s.append(1, entries(150, 1)));
+        old_log = disk.raw(files(disk, "log")[0]);
+        vector<Event> out;
+        for (uint64_t i = 1; i <= 100; i++) state.apply(i, Request(), out);
+        vector<char> buf;
+        state.save(buf);
+        Snap at;
+        at.index = 100;
+        at.term = 5;
+        EXPECT_TRUE(s.install(at, buf));
+        EXPECT_TRUE(s.append(101, entries(20, 5)));
+    }
+
+    Saved open() {
+        Engine e;
+        Store s(disk, 1000000, false);
+        Saved saved;
+        string msg;
+        EXPECT_TRUE(s.open(e, saved, msg)) << msg;
+        EXPECT_EQ(e.last_index(), 100u);
+        EXPECT_EQ(saved.snap.term, 5u);
+        return saved;
+    }
+};
+
+// The simulator found this one: a deleted log file came back after a power cut, and
+// the server then threw away the new entries as well.
+TEST(Store, OldLogThatComesBackIsIgnored) {
+    Replaced r;
+    r.disk.bring_back("log-00000000000000000001", r.old_log);
+    Saved s = r.open();
+    ASSERT_EQ(s.entries.size(), 20u);
+    EXPECT_EQ(s.entries[0].term, 5u);
+}
+
+// It stopped right after the snapshot was saved, before the new log was started.
+TEST(Store, WrongLogUnderASnapshotIsDropped) {
+    Replaced r;
+    for (const string& x : files(r.disk, "log")) r.disk.remove(x);
+    r.disk.bring_back("log-00000000000000000001", r.old_log);
+    EXPECT_EQ(r.open().entries.size(), 0u);
+    EXPECT_EQ(r.open().entries.size(), 0u);  // and it stays that way
 }
 
 // The same on real files, with the snapshot thread running.
@@ -198,18 +287,18 @@ TEST(Store, RealDiskRestart) {
         EXPECT_FALSE(second.open(dir, msg));  // two servers must not share it
         Engine eng;
         add_users(eng);
-        Store store(disk, 1000);
-        ASSERT_TRUE(store.open(eng, msg)) << msg;
-        ASSERT_EQ(eng.last_index(), log.size());
+        Node node(0, 1, disk, 1000);
+        ASSERT_TRUE(node.open(eng, msg)) << msg;
+        ASSERT_EQ(node.raft.last_index(), log.size() + 1);
+        log.push_back(Request());
+        ASSERT_TRUE(node.settle());
         ASSERT_EQ(eng.hash(), hash_of(log, log.size()));
-        vector<Event> out;
         for (int i = 0; i < 150; i++) {
-            vector<Request> batch;
-            for (int k = 0; k < 30; k++) batch.push_back(gen.next());
-            ASSERT_TRUE(store.append(eng.last_index() + 1, batch, 0));
-            for (const Request& r : batch) eng.apply(eng.last_index() + 1, r, out);
-            log.insert(log.end(), batch.begin(), batch.end());
-            ASSERT_TRUE(store.after_batch(eng));
+            for (int k = 0; k < 30; k++) {
+                log.push_back(gen.next());
+                node.propose(log.back());
+            }
+            ASSERT_TRUE(node.settle());
         }
     }
     filesystem::remove_all(dir);

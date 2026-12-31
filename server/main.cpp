@@ -3,7 +3,6 @@
 #include <cstdlib>
 #include <memory>
 
-#include "../storage/store.h"
 #include "server.h"
 
 using namespace std;
@@ -29,28 +28,38 @@ int main(int argc, char** argv) {
     string msg, folder = argv[3];
     if (!load_accounts(argv[1], eng, tokens, msg)) return error(msg);
 
-    RealDisk disk;
-    unique_ptr<Store> store;
-    if (folder != "none") {
+    RealDisk real;
+    NoDisk none;
+    bool saving = folder != "none";
+    uint64_t every = UINT64_MAX;  // never take a snapshot
+    if (saving) {
         const char* n = getenv("SNAP_EVERY");
-        long every = n ? atol(n) : 1000000;
-        if (every < 1) return error("SNAP_EVERY must be at least 1");
-        store.reset(new Store(disk, (uint64_t)every));
-        if (!disk.open(folder, msg) || !store->open(eng, msg)) return error(msg);
-        if (!store->warning.empty()) fprintf(stderr, "Warning: %s\n", store->warning.c_str());
-        for (const auto& t : tokens) {
-            if (!eng.has_user(t.first)) {
-                return error("user " + to_string(t.first) + " is in the accounts file but not in " + folder +
-                             ". Accounts are only read on the first start.");
-            }
-        }
-        if (eng.last_index() == 0) printf("New exchange in %s.\n", folder.c_str());
-        else printf("Restored %llu requests, %llu of them from the log.\n", (unsigned long long)eng.last_index(),
-                    (unsigned long long)store->replayed);
-        if (store->dropped) printf("Dropped an unfinished last batch. Nobody had a reply to it.\n");
+        long k = n ? atol(n) : 1000000;
+        if (k < 1) return error("SNAP_EVERY must be at least 1");
+        every = (uint64_t)k;
+        if (!real.open(folder, msg)) return error(msg);
     }
+    Disk& disk = saving ? (Disk&)real : (Disk&)none;
+    Node node(0, 1, disk, every);
+    if (!node.open(eng, msg)) return error(msg);
+    if (!node.settle()) return error("cannot write to the data folder");
+    if (!node.store.warning.empty()) fprintf(stderr, "Warning: %s\n", node.store.warning.c_str());
+    for (const auto& t : tokens) {
+        if (!eng.has_user(t.first)) {
+            return error("user " + to_string(t.first) + " is in the accounts file but not in " + folder +
+                         ". Accounts are only read on the first start.");
+        }
+    }
+    if (saving && eng.last_index() == 1) {
+        printf("New exchange in %s.\n", folder.c_str());
+    } else if (saving) {
+        printf("Restored %llu entries, %zu of them from the log.\n", (unsigned long long)(eng.last_index() - 1),
+               node.store.replayed);
+    }
+    if (node.store.dropped) printf("Dropped an unfinished last batch. Nobody had a reply to it.\n");
 
-    Server s(eng, tokens, store.get());
+    Server s(eng, tokens, node);
+    node.writes = 0;
     if (!s.start(argc == 5 ? argv[4] : "127.0.0.1", atoi(argv[2]), msg)) return error(msg);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -64,9 +73,9 @@ int main(int argc, char** argv) {
     }
     bool ok = eng.check(msg);
     printf("\nStopped after %ld requests", s.done);
-    if (store && s.batches) {
-        printf(" in %ld disk writes (%.1f per write)", s.batches, (double)s.done / (double)s.batches);
-        if (store->longest_pause > 0) printf(", longest snapshot pause %.1f ms", store->longest_pause);
+    if (saving && node.writes) {
+        printf(" in %ld disk writes (%.1f per write)", node.writes, (double)s.done / (double)node.writes);
+        if (node.store.longest_pause > 0) printf(", longest snapshot pause %.1f ms", node.store.longest_pause);
     }
     printf(". %s\n", ok ? "All money rules hold." : ("BROKEN RULE: " + msg).c_str());
     return ok ? 0 : 1;
