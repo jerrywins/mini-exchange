@@ -3,6 +3,9 @@
 // The schedule does not wait for the server. If the server is slow, requests pile up
 // and the waiting time counts, because time is measured from when a request was DUE,
 // not from when it was sent. Waiting for each reply would hide the worst delays.
+//
+// If the leader dies, the clients find the new one and send again what was unanswered.
+// That time counts as well.
 #include <sys/socket.h>
 
 #include <algorithm>
@@ -26,18 +29,27 @@ static int64_t now_ns() {
     return chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+struct Sent {
+    Request r;
+    int64_t due = 0;
+};
+
 struct Trader {
     Client c;
+    uint32_t user = 0;
     uint64_t id = 0;
-    string out;               // bytes not sent yet
-    deque<int64_t> due;       // scheduled, not sent yet
-    deque<int64_t> waiting;   // sent, not answered: the time each was due
-    deque<uint64_t> orders;   // own order ids, oldest first
+    bool up = false;
+    string out;              // bytes not sent yet
+    deque<int64_t> due;      // scheduled, not sent yet
+    deque<Sent> waiting;     // sent, not answered
+    deque<uint64_t> orders;  // own order ids, oldest first
 };
 
 struct Stats {
     vector<double> ms;
-    long trades = 0, rejects = 0;
+    long trades = 0, rejects = 0, lost = 0;
+    int64_t last_reply = 0;
+    double gap = 0;  // longest time without any reply, in ms
 };
 
 // New limit and market orders near Rs 100. Old orders are cancelled.
@@ -64,9 +76,12 @@ static bool blocked() { return errno == EAGAIN || errno == EWOULDBLOCK || errno 
 
 static bool send_some(Trader& t, mt19937_64& rng) {
     while (!t.due.empty() && t.waiting.size() < MAX_WAITING) {
-        put_request(t.out, make(t, rng));
-        t.waiting.push_back(t.due.front());
+        Sent s;
+        s.r = make(t, rng);
+        s.due = t.due.front();
         t.due.pop_front();
+        put_request(t.out, s.r);
+        t.waiting.push_back(s);
     }
     if (t.out.empty()) return true;
     ssize_t n = send(t.c.fd(), t.out.data(), t.out.size(), 0);
@@ -86,9 +101,13 @@ static bool read_some(Trader& t, Stats& s) {
     Got g;
     while ((g = t.c.take(r)) == GOT_ONE) {
         if (r.type == MSG_DONE) {
-            if (t.waiting.empty()) return false;
-            s.ms.push_back((double)(now - t.waiting.front()) / 1e6);
+            if (t.waiting.empty() || t.waiting.front().r.id != r.id) return false;
+            s.ms.push_back((double)(now - t.waiting.front().due) / 1e6);
+            s.gap = max(s.gap, (double)(now - s.last_reply) / 1e6);
+            s.last_reply = now;
             t.waiting.pop_front();
+        } else if (r.type == MSG_NOT_LEADER) {
+            return false;
         } else if (r.type == FILLED && r.e.req != 0) {
             s.trades++;
         } else if (r.type == REJECTED && r.e.why != NOT_OPEN) {
@@ -98,18 +117,42 @@ static bool read_some(Trader& t, Stats& s) {
     return g != GOT_BAD;
 }
 
+// Logs in, also after a lost connection.
+static bool come_up(Trader& t, const vector<Address>& group, int& leader, Poller& poller, map<int, Trader*>& by_fd,
+                    int ms) {
+    if (!t.c.login(group, leader, t.user, "token-" + to_string(t.user), ms)) return false;
+    if (t.id == 0) t.id = t.c.last_id();
+    t.out.clear();
+    for (const Sent& s : t.waiting) put_request(t.out, s.r);
+    set_nonblock(t.c.fd());
+    poller.add(t.c.fd());
+    by_fd[t.c.fd()] = &t;
+    t.up = true;
+    return true;
+}
+
+static void go_down(Trader& t, Poller& poller, map<int, Trader*>& by_fd) {
+    poller.remove(t.c.fd());
+    by_fd.erase(t.c.fd());
+    t.c.close();
+    t.up = false;
+}
+
 static double at(const vector<double>& v, double part) {
     return v[min(v.size() - 1, (size_t)((double)v.size() * part))];
 }
 
 int main(int argc, char** argv) {
-    if (argc != 6) {
-        printf("usage: load ADDRESS PORT CLIENTS REQUESTS_PER_SECOND SECONDS\n");
+    vector<Address> group;
+    if (argc < 5 || argc > 6 || !parse_addresses(argv[1], group)) {
+        printf("usage: load ADDRESS:PORT[,ADDRESS:PORT,...] CLIENTS REQUESTS_PER_SECOND SECONDS [live]\n");
         printf("Uses users 1 to CLIENTS with tokens token-1, token-2, ... from make_accounts.\n");
+        printf("live prints one line per second.\n");
         return 1;
     }
-    int port = atoi(argv[2]), clients = atoi(argv[3]);
-    long rate = atol(argv[4]), secs = atol(argv[5]);
+    int clients = atoi(argv[2]);
+    long rate = atol(argv[3]), secs = atol(argv[4]);
+    bool live = argc == 6;
     if (clients < 1 || rate < 1 || secs < 1) {
         printf("clients, rate and seconds must be at least 1\n");
         return 1;
@@ -119,16 +162,14 @@ int main(int argc, char** argv) {
     vector<unique_ptr<Trader>> all;
     map<int, Trader*> by_fd;
     Poller poller;
+    int leader = 0;
     for (int i = 1; i <= clients; i++) {
         unique_ptr<Trader> t(new Trader);
-        if (!t->c.login(argv[1], port, (uint32_t)i, "token-" + to_string(i))) {
+        t->user = (uint32_t)i;
+        if (!come_up(*t, group, leader, poller, by_fd, 10000)) {
             printf("client %d cannot log in\n", i);
             return 1;
         }
-        t->id = t->c.last_id();
-        set_nonblock(t->c.fd());
-        poller.add(t->c.fd());
-        by_fd[t->c.fd()] = t.get();
         all.push_back(std::move(t));
     }
 
@@ -138,7 +179,12 @@ int main(int argc, char** argv) {
     s.ms.reserve((size_t)total);
     vector<Ready> ready;
     int64_t start = now_ns();
+    s.last_reply = start;
     int64_t give_up = start + (secs + 20) * 1000000000LL;
+    int64_t try_again = 0;
+    long shown = 0;     // seconds printed
+    size_t before = 0;  // replies until then
+    string note;
 
     // This loop never sleeps, so requests go out on time. It uses one full core.
     while ((long)s.ms.size() < total) {
@@ -150,13 +196,37 @@ int main(int argc, char** argv) {
             all[(size_t)(next % clients)]->due.push_back(due);
             next++;
         }
-        bool ok = true;
-        for (auto& t : all) ok = ok && send_some(*t, rng);
+
+        bool some_down = false;
+        for (auto& t : all) {
+            if (t->up && !send_some(*t, rng)) go_down(*t, poller, by_fd), s.lost++;
+            some_down = some_down || !t->up;
+        }
+        if (some_down && now >= try_again) {
+            if (group.size() == 1) {
+                printf("LOST THE SERVER after %zu replies\n", s.ms.size());
+                return 1;
+            }
+            for (auto& t : all) {
+                // If one cannot find a leader, the others cannot either. Wait a little.
+                if (!t->up && !come_up(*t, group, leader, poller, by_fd, 0)) break;
+            }
+            try_again = now_ns() + 5000000;
+        }
         poller.wait(0, ready);
-        for (const Ready& r : ready) ok = ok && read_some(*by_fd[r.fd], s);
-        if (!ok) {
-            printf("LOST A CONNECTION after %zu replies\n", s.ms.size());
-            return 1;
+        for (const Ready& r : ready) {
+            auto it = by_fd.find(r.fd);
+            if (it != by_fd.end() && !read_some(*it->second, s)) go_down(*it->second, poller, by_fd), s.lost++;
+        }
+
+        if (live && now - start >= (shown + 1) * 1000000000LL) {
+            shown++;
+            size_t got = s.ms.size() - before;
+            double worst = got ? *max_element(s.ms.begin() + (long)before, s.ms.end()) : 0;
+            printf("second %3ld   answered %6zu   slowest %8.1f ms   leader: %s\n", shown, got, worst,
+                   some_down ? "looking..." : ("server " + to_string(leader + 1)).c_str());
+            fflush(stdout);
+            before = s.ms.size();
         }
     }
     double took = (double)(now_ns() - start) / 1e9;
@@ -171,5 +241,6 @@ int main(int argc, char** argv) {
     printf("%ld trades, %ld rejected (not counting cancels of closed orders)\n", s.trades, s.rejects);
     printf("delay in ms: p50 %.3f  p90 %.3f  p99 %.3f  p99.9 %.3f  max %.3f\n", at(s.ms, 0.5), at(s.ms, 0.9),
            at(s.ms, 0.99), at(s.ms, 0.999), s.ms.back());
+    if (s.lost) printf("connections lost %ld times, longest time without any reply %.0f ms\n", s.lost, s.gap);
     return (long)s.ms.size() == total ? 0 : 1;
 }

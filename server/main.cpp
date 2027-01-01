@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <random>
 
 #include "server.h"
 
@@ -17,16 +18,28 @@ static int error(const string& msg) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4 || argc > 5) {
-        printf("usage: server ACCOUNTS_FILE PORT DATA_FOLDER [ADDRESS]\n");
-        printf("DATA_FOLDER keeps the orders. Write none to save nothing.\n");
+    bool grouped = argc == 6 && string(argv[2]) == "group";
+    if (!grouped && argc != 4 && argc != 5) {
+        printf("one server:   server ACCOUNTS_FILE PORT DATA_FOLDER [ADDRESS]\n");
+        printf("in a group:   server ACCOUNTS_FILE group GROUP_FILE NUMBER DATA_FOLDER\n");
+        printf("DATA_FOLDER keeps the orders. A single server can use none to save nothing.\n");
         printf("The address is 127.0.0.1 if you leave it out: only this computer can connect.\n");
         return 1;
     }
     Engine eng;
     Tokens tokens;
-    string msg, folder = argv[3];
+    string msg, folder = grouped ? argv[5] : argv[3];
     if (!load_accounts(argv[1], eng, tokens, msg)) return error(msg);
+
+    Group g;
+    int me = 0;
+    if (grouped) {
+        if (!load_group(argv[3], g, msg)) return error(msg);
+        me = atoi(argv[4]) - 1;
+        if (me < 0 || me >= (int)g.servers.size()) return error("there is no server with this number in the group");
+        if (folder == "none") return error("a server in a group needs a data folder");
+    }
+    uint64_t print = eng.hash();  // all servers must start from the same accounts
 
     RealDisk real;
     NoDisk none;
@@ -40,9 +53,9 @@ int main(int argc, char** argv) {
         if (!real.open(folder, msg)) return error(msg);
     }
     Disk& disk = saving ? (Disk&)real : (Disk&)none;
-    Node node(0, 1, disk, every);
+    Node node(me, grouped ? (int)g.servers.size() : 1, disk, every, true, random_device()());
     if (!node.open(eng, msg)) return error(msg);
-    if (!node.settle()) return error("cannot write to the data folder");
+    if (!grouped && !node.settle()) return error("cannot write to the data folder");
     if (!node.store.warning.empty()) fprintf(stderr, "Warning: %s\n", node.store.warning.c_str());
     for (const auto& t : tokens) {
         if (!eng.has_user(t.first)) {
@@ -50,20 +63,22 @@ int main(int argc, char** argv) {
                          ". Accounts are only read on the first start.");
         }
     }
-    if (saving && eng.last_index() == 1) {
-        printf("New exchange in %s.\n", folder.c_str());
-    } else if (saving) {
-        printf("Restored %llu entries, %zu of them from the log.\n", (unsigned long long)(eng.last_index() - 1),
-               node.store.replayed);
-    }
+    uint64_t had = node.raft.last_index() - (grouped ? 0 : 1);  // a single server just added one
+    if (saving && had == 0) printf("New exchange in %s.\n", folder.c_str());
+    else if (saving) printf("Found %llu entries, %zu of them in the log.\n", (unsigned long long)had, node.store.replayed);
     if (node.store.dropped) printf("Dropped an unfinished last batch. Nobody had a reply to it.\n");
 
     Server s(eng, tokens, node);
     node.writes = 0;
-    if (!s.start(argc == 5 ? argv[4] : "127.0.0.1", atoi(argv[2]), msg)) return error(msg);
+    string host = argc == 5 ? argv[4] : "127.0.0.1";
+    int port = grouped ? g.servers[me].port : atoi(argv[2]);
+    if (grouped) host = g.servers[me].host;
+    if (grouped && !s.join(g, me, print, msg)) return error(msg);
+    if (!s.start(host, port, msg)) return error(msg);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    printf("Exchange is open on port %d with %zu users. Press Ctrl+C to stop.\n", s.port(), tokens.size());
+    if (grouped) printf("Server %d of %zu, port %d.\n", me + 1, g.servers.size(), s.port());
+    else printf("Exchange is open on port %d with %zu users. Press Ctrl+C to stop.\n", s.port(), tokens.size());
     fflush(stdout);
 
     s.run(stop);
@@ -72,6 +87,9 @@ int main(int argc, char** argv) {
         return error("\nTHE DISK FAILED. Stopped without answering the last requests.");
     }
     bool ok = eng.check(msg);
+    if (grouped) {
+        printf("\nposition %llu state %016llx", (unsigned long long)eng.last_index(), (unsigned long long)eng.hash());
+    }
     printf("\nStopped after %ld requests", s.done);
     if (saving && node.writes) {
         printf(" in %ld disk writes (%.1f per write)", node.writes, (double)s.done / (double)node.writes);

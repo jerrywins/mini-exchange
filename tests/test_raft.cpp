@@ -82,6 +82,24 @@ TEST(Raft, CutOffLeaderIsReplaced) {
     EXPECT_EQ(s.error, "");
 }
 
+// A server that comes back must not push out a leader that works.
+TEST(Raft, ReturningServerDoesNotDisturb) {
+    for (uint64_t seed = 1; seed <= 50; seed++) {
+        Sim s(3, seed, 1000000);
+        int l = wait_for_leader(s);
+        s.sending = false;  // so it misses nothing, and only the working leader is a reason to say no
+        s.run(20);
+        s.isolate((l + 1) % 3, true);
+        s.run(500);
+        s.isolate((l + 1) % 3, false);
+        s.run(200);
+        ASSERT_EQ(s.elections, 1) << "seed " << seed;
+        ASSERT_EQ(s.leader(), l);
+        s.expect_recovery();
+        ASSERT_EQ(s.error, "");
+    }
+}
+
 TEST(Raft, ServerThatWasAwayLongGetsASnapshot) {
     Sim s(3, 5, 200);
     int l = wait_for_leader(s);
@@ -97,6 +115,21 @@ TEST(Raft, ServerThatWasAwayLongGetsASnapshot) {
     EXPECT_EQ(s.error, "");
 }
 
+// The snapshot must come at once, not after a timer from an earlier lost one.
+TEST(Raft, ReturningServerCatchesUpQuickly) {
+    for (uint64_t seed = 1; seed <= 30; seed++) {
+        Sim s(3, seed, 200);
+        int l = wait_for_leader(s);
+        int away = (l + 1) % 3;
+        s.crash(away, true);
+        s.stay_down(away, 1000 + (long)seed * 7);
+        s.run(1000 + (int)seed * 7);
+        s.run(60);  // 0.6 seconds
+        ASSERT_EQ(s.error, "");
+        ASSERT_GT(s.position(away) + 60, s.agreed()) << "seed " << seed;
+    }
+}
+
 // Makes server 0 of 3 the leader, with two old entries that are not committed.
 static void make_leader(Raft& r) {
     Saved s;
@@ -105,15 +138,18 @@ static void make_leader(Raft& r) {
     s.entries[0].term = 1;
     s.entries[1].term = 2;
     r.start(s);
-    while (r.term() == 2) r.tick();  // until it asks for votes
+    Work w;
     Msg m;
-    m.kind = VOTE_ANSWER;
     m.from = 1;
     m.to = 0;
-    m.term = r.term();
     m.ok = true;
+    for (int i = 0; i < 100; i++) r.tick();  // until it wants to become leader
+    m.kind = PRE_ANSWER;
+    m.term = 3;
     r.step(m);
-    Work w;
+    ASSERT_EQ(r.term(), 3u);
+    m.kind = VOTE_ANSWER;
+    r.step(m);
     r.take(w);
     r.saved();
 }
@@ -127,6 +163,66 @@ static Msg copied(const Raft& r, uint64_t index) {
     m.ok = true;
     m.index = index;
     return m;
+}
+
+// A snapshot sent before the connection is open gets lost, and the server then waits for
+// the next one. So the leader sends it only to a server that has answered.
+TEST(Raft, SnapshotOnlyAfterAnAnswer) {
+    Raft r(0, 3, 1);
+    make_leader(r);
+    r.step(copied(r, 3));  // server 1 has everything, server 2 is silent
+    // So many that the leader stops sending to the silent one.
+    for (int i = 0; i < 30000; i++) r.propose(Request());
+    Work w;
+    r.take(w);
+    r.saved();
+    r.step(copied(r, r.last_index()));
+    Snap s;
+    s.index = 29000;
+    s.term = r.term();
+    r.have_snap(s, 28900);
+    for (int i = 0; i < 20; i++) {
+        r.tick();
+        r.take(w);
+        for (const Msg& m : w.now) EXPECT_NE(m.kind, SNAP);
+    }
+    Msg no = copied(r, 0);
+    no.from = 2;
+    no.ok = false;
+    no.hint = 1;
+    r.step(no);
+    r.take(w);
+    int snaps = 0;
+    for (const Msg& m : w.now) snaps += m.kind == SNAP && m.to == 2;
+    EXPECT_EQ(snaps, 1);
+}
+
+TEST(Raft, NoPreVoteWhileALeaderWorks) {
+    Raft r(0, 3, 1);
+    Saved s;
+    s.term = 3;
+    r.start(s);
+    Msg beat;
+    beat.kind = APPEND;
+    beat.from = 1;
+    beat.to = 0;
+    beat.term = 3;
+    r.step(beat);
+    Msg ask;
+    ask.kind = PRE_ASK;
+    ask.from = 2;
+    ask.to = 0;
+    ask.term = 4;
+    Work w;
+    r.step(ask);
+    r.take(w);
+    EXPECT_FALSE(w.after.back().ok);
+    EXPECT_EQ(r.term(), 3u);
+    for (int i = 0; i < 2 * ELECTION_TICKS; i++) r.tick();  // the leader is gone
+    r.step(ask);
+    r.take(w);
+    EXPECT_TRUE(w.after.back().ok);
+    EXPECT_EQ(r.term(), 3u);  // still nothing promised
 }
 
 // Figure 8 of the paper. An entry from an older term can still be replaced, even when

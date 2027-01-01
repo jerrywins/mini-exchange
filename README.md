@@ -1,11 +1,31 @@
 # Mini Stock Exchange
 
-A small stock exchange in C++20. The goal is a three-server exchange that loses no confirmed
-order when one server dies.
+A stock exchange in C++20. Three servers keep the same orders, accounts and shares. When one of
+them dies, trading goes on and **no confirmed order is lost**.
 
-**Done so far:** a complete single server with a disk log, snapshots and crash recovery. The Raft
-algorithm is finished and tested in a simulator.
-**Next:** connect three real servers over the network.
+```text
+Clients
+   |  orders, each with its own id
+   v
++---------------- Leader ----------------+
+|  Gateway    TCP, rejects bad messages  |        Follower 1
+|  Raft       copies each batch ------------------> saves it, answers
+|  Disk log   saves the batch            |        Follower 2
+|  Engine     once 2 of 3 have saved it  | -------> saves it, answers
++----------------------------------------+
+   |  replies
+   v
+```
+
+- **Matching:** limit and market orders, best price first, then earliest, with partial fills
+- **Accounts:** cash and shares are reserved before an order enters the book. Money is counted
+  in whole paise
+- **Exactly once:** an order sent twice with the same id takes effect once
+- **Crash recovery:** checksummed log, snapshots in the background
+- **Replication:** Raft, written from the paper, tested in a simulator that can repeat any
+  failure
+
+Measured numbers with the hardware they came from: [docs/results.md](docs/results.md)
 
 ## Build and test
 
@@ -18,87 +38,79 @@ cmake --build build -j
 ./build/tests
 ```
 
-## Try it
+## See it survive
 
-Start the exchange:
+```
+bash scripts/demo.sh
+```
+
+100 clients trade. After 6 seconds the leader is killed with `kill -9`, and later it returns.
+At the end, all three servers must have the same state.
+
+## Trade yourself
+
+```
+bash scripts/group.sh start
+./build/client 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003 1 token-1
+```
+
+Open a second terminal with user 2 and `token-2`. Type `sell 0 10 101` in one and `buy 0 5 101`
+in the other. Then, in a third terminal, kill the leader and keep trading:
+
+```
+bash scripts/group.sh kill leader
+bash scripts/group.sh start
+bash scripts/group.sh stop
+```
+
+One server without a group:
 
 ```
 ./build/make_accounts 200 > accounts.txt
 ./build/server accounts.txt 9000 data
+./build/client 127.0.0.1:9000 1 token-1
 ```
 
-Trade from two other terminals:
+## Measure and attack it
 
-```
-./build/client 127.0.0.1 9000 1 token-1
-./build/client 127.0.0.1 9000 2 token-2
-```
+| Command | What it does |
+|---|---|
+| `bash scripts/results.sh` | Everything below, and writes `docs/results.md` (about 15 minutes) |
+| `bash scripts/load.sh 100 10000 10` | One server, 100 clients, 10,000 requests/s, 10 seconds |
+| `bash scripts/crash.sh 1000` | Kills one server 1,000 times during trading |
+| `bash scripts/group_test.sh 100` | 100 attacks on a group of three |
+| `RAFT_RUNS=1000 ./build/tests --gtest_filter=Raft.Chaos` | 1,000 simulated groups |
 
-Type `sell 0 10 101` in one and `buy 0 5 101` in the other.
-
-Stop the server with Ctrl+C, or kill it, and start it again: everything is still there.
-To begin from zero, delete the `data` folder.
-
-Load test with 100 clients, 10,000 requests a second, for 10 seconds:
-
-```
-bash scripts/load.sh 100 10000 10
-```
-
-Kill the server 1,000 times while clients trade (takes several minutes, try 50 first):
-
-```
-bash scripts/crash.sh 1000
-```
-
-## More checks
-
-Find memory errors (use `-DSAN=thread` for thread races):
-
-```
-cmake -B build-san -DSAN=address,undefined
-cmake --build build-san -j
-./build-san/tests
-```
-
-Speed tests:
-
-```
-./build/bench_engine
-./build/bench_fsync ~
-```
-
-## Read the code in this order
-
-1. `engine/types.h`: requests, events and limits
-2. `tests/test_engine.cpp`: every trading rule as a short example
-3. `engine/engine.h`, then `engine/engine.cpp`: `apply`, `new_order`, `match`, `cancel`
-4. `engine/state.cpp`: save, load and `check`, which tests all the money rules
-5. `tests/slow_engine.h`: the simple second engine
-6. `docs/messages.md`, then `server/message.cpp`: the network messages
-7. `server/server.cpp`: `run` first, then `read_from`, `run_batch` and `finish_round`
-8. `docs/storage.md`, then `storage/store.cpp`: `append`, `open`, `replay`, `start_snapshot`
-9. `docs/raft.md`, then `raft/raft.cpp`: `campaign`, `on_vote_ask`, `on_append`, `advance_commit`
-10. `tests/sim.h`: `round`, `make_trouble` and `check`
-11. `client/load.cpp`: why time is measured from when a request was due
+Find memory errors with `cmake -B build-san -DSAN=address,undefined`, and thread races with
+`-DSAN=thread`.
 
 ## How it is tested
 
-- Hand-written tests for each trading rule.
-- Random requests go to two engines written in different ways. Every event must be equal.
-  The same seed always gives the same requests, so a failure can be repeated.
-- All money rules are recalculated from scratch during the random tests.
-- Replaying a log, or loading a snapshot and continuing, must give the same state hash.
-- Network tests run a real server: 100 clients at once, broken and random bytes, reconnects,
-  and a client that never reads.
-- A simulator runs groups of 3 and 5 Raft servers through crashes, power cuts, lost messages
-  and network splits. Any failure can be repeated from its seed.
-- A fake disk loses power at random moments, and the real server is killed with `kill -9`.
+- **Rules:** a hand-written test for each trading rule.
+- **Two engines:** random requests go to the real engine and to a slow, simple one. Every event
+  must be equal, and all money rules are checked from scratch.
+- **Simulator:** groups of 3 and 5 Raft servers with crashes, power cuts, lost, repeated and
+  delayed messages, and network splits.
+- **Fake disk:** loses power at random moments. `kill -9` cannot test that.
+- **Real programs:** killed, frozen and restarted while clients trade. The clients write down
+  every answer and check it again after each reconnect.
+- **Load:** requests are sent on a fixed schedule, and time counts from when a request was due.
+  Waiting for each reply would hide the worst delays.
+
+## Read the code in this order
+
+1. `engine/types.h`, then `tests/test_engine.cpp`: every trading rule as a short example
+2. `engine/engine.cpp`: `apply`, `new_order`, `match`, `cancel`
+3. `docs/storage.md`, then `storage/store.cpp`: `append`, `open`, `read_log`
+4. `docs/raft.md`, then `raft/raft.cpp`: `campaign`, `on_vote_ask`, `on_append`, `advance_commit`
+5. `tests/sim.h`: `round`, `make_trouble`, `check`
+6. `docs/messages.md`, then `server/server.cpp`: `run`, `run_batch`, `finish_logins`
+7. `client/client.cpp`: how `login` finds the leader
 
 ## Known limits
 
-- Raft is not connected to the network yet, so a broken disk still loses everything.
-- Messages, including login tokens, are not encrypted.
-- Order book is a sorted map with a list at each price. Simple first, faster later.
+- Messages, login tokens and the links between servers are not encrypted.
+- The number of servers in a group is fixed.
 - While a snapshot is written, it competes with the log for the disk, so some replies are slower.
 - Reused request ids return the first result only for the last 1,000 requests of a user.
+- 10 made-up stocks, simulated money, no short selling, margin or opening auction.

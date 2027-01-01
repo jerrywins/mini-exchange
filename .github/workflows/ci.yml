@@ -33,3 +33,5 @@ jobs:
         run: bash scripts/load.sh 100 2000 5
       - name: Kill the server again and again
         run: bash scripts/crash.sh ${{ github.event_name == 'schedule' && 1000 || 50 }}
+      - name: Attack a group of three servers
+        run: bash scripts/group_test.sh ${{ github.event_name == 'schedule' && 100 || 10 }}

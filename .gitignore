@@ -5,3 +5,5 @@ accounts.txt
 data/
 crash-data.*
 load-data.*
+group-test.*
+group-data*/

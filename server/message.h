@@ -47,4 +47,5 @@ bool get_login(const Frame& f, uint32_t& user, std::string& token);
 bool get_request(const Frame& f, Request& r);  // does not set r.user
 void put_event(std::string& out, const Event& e);
 void put_number(std::string& out, uint8_t type, uint64_t x);  // DONE and LOGIN_OK
+void put_small(std::string& out, uint8_t type, uint8_t x);    // NOT_LEADER
 void put_empty(std::string& out, uint8_t type);               // LOGIN_BAD

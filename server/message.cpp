@@ -155,6 +155,11 @@ void put_number(string& out, uint8_t type, uint64_t x) {
     put(out, x, 8);
 }
 
+void put_small(string& out, uint8_t type, uint8_t x) {
+    head(out, type, 1);
+    put(out, x, 1);
+}
+
 void put_empty(string& out, uint8_t type) { head(out, type, 0); }
 
 bool get_reply(const Frame& f, Reply& r) {

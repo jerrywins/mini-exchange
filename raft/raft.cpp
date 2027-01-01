@@ -6,7 +6,7 @@ using namespace std;
 
 static const size_t MAX_ENTRIES = 2000;   // in one message
 static const uint64_t MAX_AHEAD = 20000;  // sent to one server but not answered yet
-static const int SNAP_TICKS = 200;        // before the same snapshot is sent again
+static const int SNAP_TICKS = 50;         // before the same snapshot is sent again
 
 Raft::Raft(int my_id, int count, uint64_t seed) : me(my_id), n(count), rng(seed) {
     votes.resize((size_t)n);
@@ -55,14 +55,18 @@ Msg Raft::make(uint8_t kind, int to) const {
 
 void Raft::tick() {
     if (role != LEADER) {
-        if (++timer >= timeout) campaign();
+        if (++timer >= timeout) ask_first();
         return;
     }
     if (++timer >= HEARTBEAT_TICKS) {
         timer = 0;
         beat = true;
     }
-    for (Peer& p : peers) p.snap_wait = max(0, p.snap_wait - 1);
+    for (Peer& p : peers) {
+        p.snap_wait = max(0, p.snap_wait - 1);
+        // Gone. If a snapshot was on its way, it is lost. Send one as soon as it is back.
+        if (++p.silent > ELECTION_TICKS) p.snap_wait = 0;
+    }
 
     // A leader that is cut off from most servers cannot commit anything. It steps down,
     // so its clients look for the new leader instead of waiting for ever.
@@ -74,6 +78,29 @@ void Raft::tick() {
             peers[i].heard = false;
         }
         if (heard * 2 <= n) follow(cur, -1);
+    }
+}
+
+void Raft::hear(int from) {
+    if (role == FOLLOWER && from == leader_id) timer = 0;
+}
+
+// Before a real election, ask if it could be won. Terms and votes stay as they are.
+// Without this, a server that was cut off would come back with a high term and force the
+// healthy leader out.
+void Raft::ask_first() {
+    role = ASKING;
+    leader_id = -1;
+    reset_timer();
+    fill(votes.begin(), votes.end(), false);
+    votes[me] = true;
+    for (int i = 0; i < n; i++) {
+        if (i == me) continue;
+        Msg m = make(PRE_ASK, i);
+        m.term = cur + 1;  // the term it would have
+        m.index = last_index();
+        m.log_term = term_at(last_index());
+        after.push_back(m);
     }
 }
 
@@ -103,6 +130,7 @@ void Raft::lead() {
         p = Peer();
         p.next = last_index() + 1;
         p.heard = true;
+        p.silent = ELECTION_TICKS + 1;  // no snapshot until it answers, or it may get lost
     }
     // Entries from older terms are only committed together with one from this term
     // (section 5.4.2). The empty entry makes that happen at once.
@@ -123,6 +151,8 @@ bool Raft::propose(const Request& r) {
 // ---- messages ----
 
 void Raft::step(const Msg& m) {
+    if (m.kind == PRE_ASK) return on_pre_ask(m);
+    if (m.kind == PRE_ANSWER) return on_pre_answer(m);
     if (m.term > cur) follow(m.term, -1);
     if (m.term < cur) {
         // From the past. Tell the sender the new term, so it steps down.
@@ -146,13 +176,35 @@ void Raft::step(const Msg& m) {
     }
 }
 
-void Raft::on_vote_ask(const Msg& m) {
-    // Never vote for a server that misses entries this one has. Every committed entry is
-    // on most servers, so a winner must have all of them.
+// Never vote for a server that misses entries this one has. Every committed entry is on
+// most servers, so a winner must have all of them.
+bool Raft::complete(const Msg& m) const {
     uint64_t my_term = term_at(last_index());
-    bool complete = m.log_term > my_term || (m.log_term == my_term && m.index >= last_index());
+    return m.log_term > my_term || (m.log_term == my_term && m.index >= last_index());
+}
+
+void Raft::on_pre_ask(const Msg& m) {
+    // Not while there is a leader that works.
+    bool quiet = role != LEADER && (leader_id == -1 || timer >= ELECTION_TICKS);
+    Msg a = make(PRE_ANSWER, m.from);
+    a.ok = quiet && complete(m) && m.term > cur;
+    if (a.ok) a.term = m.term;
+    after.push_back(a);
+}
+
+void Raft::on_pre_answer(const Msg& m) {
+    if (!m.ok) {
+        if (m.term > cur) follow(m.term, -1);  // this server missed some terms
+        return;
+    }
+    if (role != ASKING || m.term != cur + 1) return;
+    votes[m.from] = true;
+    if (count(votes.begin(), votes.end(), true) * 2 > n) campaign();
+}
+
+void Raft::on_vote_ask(const Msg& m) {
     Msg a = make(VOTE_ANSWER, m.from);
-    a.ok = complete && (vote == -1 || vote == m.from);
+    a.ok = complete(m) && (vote == -1 || vote == m.from);
     if (a.ok) {
         if (vote == -1) vote_dirty = true;
         vote = m.from;
@@ -219,6 +271,7 @@ void Raft::on_snap(const Msg& m) {
 void Raft::on_answer(const Msg& m) {
     Peer& p = peers[m.from];
     p.heard = true;
+    p.silent = 0;
     if (!m.ok) {
         p.next = max(p.match + 1, min(p.next, m.hint));
         send_to(m.from, false);
@@ -246,7 +299,7 @@ void Raft::send_to(int i, bool even_if_empty) {
     Peer& p = peers[i];
     if (p.next <= base.index) {
         // The entries it needs are gone from memory.
-        if (p.snap_wait == 0) {
+        if (p.snap_wait == 0 && p.silent <= ELECTION_TICKS) {
             Msg s = make(SNAP, i);
             s.index = newest.index;
             s.log_term = newest.term;

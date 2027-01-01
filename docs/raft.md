@@ -35,7 +35,7 @@ A server without a group is a group of one. It is its own majority, so the same 
 ## When something goes wrong
 
 - **Leader dies:** a follower hears nothing for 300-600 ms and asks for votes. In 200
-  simulated crashes the slowest change took 0.95 seconds.
+  simulated crashes the slowest change took 0.96 seconds.
 - **Follower has wrong entries:** the leader finds the last place where both logs agree and
   sends everything after it. The follower writes the right entries after the wrong ones.
 - **Follower is far behind:** it gets the newest snapshot instead of old entries.
@@ -72,10 +72,36 @@ right. The mistake was in reading the log files:
 Now the mark at the start of the new log makes the server ignore everything before it.
 `Store.OldLogThatComesBackIsIgnored` tests this directly.
 
+### A bug the real group found
+
+A restarted server sometimes stood still for up to two seconds. A new leader had sent it a
+snapshot before the connection was open, so the snapshot was lost, but the leader believed it
+was on its way and waited. Now a leader sends a snapshot only to a server it has heard from.
+`Raft.SnapshotOnlyAfterAnAnswer` tests this. No order was ever at risk, but the group had one
+server less to rely on during that time.
+
+## Pre-vote
+
+A server that was cut off keeps trying to become leader. In plain Raft its term grows each
+time, and when it returns, that high term forces the healthy leader out. So a server first
+asks: "would you vote for me?" The others say no while they hear from a working leader. Only
+with a majority of yes does it raise its term. Nothing is promised in this step.
+
+## The real group
+
+`server/links.cpp` carries the messages over TCP and `server/server.cpp` runs the rounds. The
+Raft code is the same as in the simulator.
+
+`scripts/group_test.sh` starts three real programs and attacks them while clients trade: it
+kills the leader, a follower, two at once or all three, and freezes the leader so that it wakes
+up believing it still leads. Each client writes down its answers, asks again after every
+reconnect and compares. At the end all three servers must have the same state.
+
 ## Known limits
 
 - The number of servers is fixed. Changing it safely needs more of the paper (section 6).
-- A server that was cut off for a while forces a new election when it returns, so trading
-  pauses for up to about a second. The "pre-vote" extension would avoid this.
 - A server that lost its disk must not simply rejoin with an empty folder, because it has
   forgotten its votes.
+- The links are not encrypted. Use them only inside a private network.
+- One thread does the network, Raft and the disk. A disk that hangs for more than 0.3 seconds
+  causes an election.

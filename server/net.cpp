@@ -1,5 +1,6 @@
 #include "net.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -7,12 +8,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
+
 #if defined(__linux__) && !defined(USE_POLL)
 #define USE_EPOLL
 #include <sys/epoll.h>
-#else
-#include <poll.h>
 #endif
+#include <poll.h>
 
 using namespace std;
 
@@ -97,6 +100,59 @@ void Poller::wait(int ms, vector<Ready>& out) {
 }
 
 #endif
+
+static bool make_address(const string& host, int port, sockaddr_in& a) {
+    a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    return port >= 0 && port <= 65535 && inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1;
+}
+
+int listen_on(const string& host, int port, string& msg) {
+    sockaddr_in a;
+    if (!make_address(host, port, a)) {
+        msg = "bad address or port: " + host + ":" + to_string(port);
+        return -1;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+        ::bind(fd, (sockaddr*)&a, sizeof(a)) != 0 || listen(fd, 512) != 0 || !set_nonblock(fd)) {
+        msg = "cannot listen on " + host + ":" + to_string(port) + ": " + strerror(errno);
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int start_connect(const string& host, int port) {
+    sockaddr_in a;
+    if (!make_address(host, port, a)) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (!set_nonblock(fd) || (connect(fd, (sockaddr*)&a, sizeof(a)) != 0 && errno != EINPROGRESS)) {
+        close(fd);
+        return -1;
+    }
+    set_nodelay(fd);
+    return fd;
+}
+
+int connect_to(const string& host, int port, int ms) {
+    int fd = start_connect(host, port);
+    if (fd < 0) return -1;
+    pollfd p = {};
+    p.fd = fd;
+    p.events = POLLOUT;
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (poll(&p, 1, ms) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+    return fd;
+}
 
 bool set_nonblock(int fd) {
     int f = fcntl(fd, F_GETFL, 0);

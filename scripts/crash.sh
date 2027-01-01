@@ -6,7 +6,7 @@ B="${BUILD:-./build}"
 DIR="$(mktemp -d ./crash-data.XXXXXX)" || exit 1
 
 if "$B/crash_test" "$B/server" "$DIR" "${1:-1000}" "${PORT:-9200}"; then
-  rm -rf "$DIR"
+  rm -rf "${DIR:?}/"
 else
   echo "The files are kept in $DIR"
   exit 1

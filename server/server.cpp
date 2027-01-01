@@ -1,12 +1,12 @@
 #include "server.h"
 
-#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 
 using namespace std;
@@ -15,7 +15,9 @@ const size_t READ_SIZE = 16 * 1024;           // most bytes read from one client
 const size_t PAUSE_OUT = 256 * 1024;          // stop reading from a client that does not read
 const size_t MAX_OUT = 4 * 1024 * 1024;       // disconnect it
 const size_t MAX_CONNS = 1000;
+const int MAX_WAITING = 600;                  // unanswered requests of one client
 const int LOGIN_SECONDS = 5;
+const int TICK_MS = 10;
 
 Server::~Server() {
     for (auto& x : conns) close(x.first);
@@ -26,37 +28,37 @@ bool Server::start(const string& host, int port, string& msg) {
     signal(SIGPIPE, SIG_IGN);  // writing to a closed socket must not stop the server
     raise_fd_limit();
 
+    listen_fd = listen_on(host, port, msg);
+    if (listen_fd < 0) return false;
     sockaddr_in a = {};
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)port);
-    if (port < 0 || port > 65535 || inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) {
-        msg = "bad address or port";
-        return false;
-    }
-    listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    int on = 1;
     socklen_t len = sizeof(a);
-    if (listen_fd < 0 || setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
-        ::bind(listen_fd, (sockaddr*)&a, sizeof(a)) != 0 || listen(listen_fd, 512) != 0 ||
-        !set_nonblock(listen_fd) || getsockname(listen_fd, (sockaddr*)&a, &len) != 0 ||
-        !poller.add(listen_fd)) {
+    if (getsockname(listen_fd, (sockaddr*)&a, &len) != 0 || !poller.add(listen_fd)) {
         msg = string("cannot listen: ") + strerror(errno);
         return false;
     }
     my_port = ntohs(a.sin_port);
+    last_tick = Clock::now();
     return true;
+}
+
+bool Server::join(const Group& g, int me, uint64_t print, string& msg) {
+    links.reset(new Links(g, me, print, poller));
+    return links->start(msg);
 }
 
 void Server::run(const atomic<bool>& stop) {
     vector<Ready> ready;
     while (!stop && !disk_failed) {
-        poller.wait(100, ready);
+        poller.wait(links ? TICK_MS : 100, ready);
         bool new_clients = false;
+        mail.clear();
+        alive.clear();
         for (const Ready& r : ready) {
             if (r.fd == listen_fd) {
                 new_clients = true;
                 continue;
             }
+            if (links && links->handle(r, mail, alive)) continue;
             auto it = conns.find(r.fd);
             if (it == conns.end() || it->second.dead) continue;
             Conn& c = it->second;
@@ -64,10 +66,28 @@ void Server::run(const atomic<bool>& stop) {
             else if (c.reading && (r.read || r.gone)) read_from(c);
             // Writing happens for everyone in finish_round.
         }
+        for (const Msg& m : mail) node.step(m);
+        for (int i : alive) node.raft.hear(i);
+        if (links) {
+            // After the messages: a heartbeat that waited here must count first.
+            count_ticks();
+            links->reconnect();
+        }
         run_batch();
         if (disk_failed) return;  // send nothing more
+        finish_logins();
         finish_round();
         if (new_clients) accept_all();
+    }
+}
+
+void Server::count_ticks() {
+    Clock::time_point now = Clock::now();
+    // After a long pause, do not catch up. Nobody else was late, only we were.
+    if (now - last_tick > chrono::milliseconds(5 * TICK_MS)) last_tick = now - chrono::milliseconds(TICK_MS);
+    while (now - last_tick >= chrono::milliseconds(TICK_MS)) {
+        node.tick();
+        last_tick += chrono::milliseconds(TICK_MS);
     }
 }
 
@@ -77,9 +97,12 @@ void Server::read_from(Conn& c) {
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
     if (n <= 0) return kill(c);
     c.in.append(tmp, (size_t)n);
+    parse(c);
+}
 
+void Server::parse(Conn& c) {
     size_t at = 0;
-    while (!c.closing && !c.dead) {
+    while (!c.closing && !c.dead && !c.joining) {
         Frame f;
         Got g = next_frame(c.in, at, f);
         if (g == GOT_MORE) break;
@@ -102,6 +125,7 @@ bool Server::handle(Conn& c, const Frame& f) {
     if (!get_request(f, r)) return false;
     r.user = c.user;  // from the login, so nobody can trade as someone else
     batch.push_back(r);
+    c.waiting++;
     return true;
 }
 
@@ -121,32 +145,60 @@ void Server::login(Conn& c, uint32_t user, const string& token) {
         return;
     }
 
-    // Finish what the user's old connection sent, so the last id is right.
-    run_batch();
-    if (disk_failed) return;
-    Conn* old = online_conn(user);
-    if (old) {
-        flush(*old);
-        kill(*old);
-    }
-    c.logged = true;
+    // Requests from the user's old connection may still be on their way. Wait for them,
+    // so that the last id is right.
     c.user = user;
-    online[user] = c.fd;
-    put_number(c.out, MSG_LOGIN_OK, eng.last_id(user));
+    c.joining = true;
+    c.join_after = node.raft.last_index() + batch.size();
+}
+
+// Tell the client where to go, then close.
+void Server::send_away(Conn& c) {
+    int l = node.raft.leader();
+    bool known = l >= 0 && !node.raft.is_leader();
+    put_small(c.out, MSG_NOT_LEADER, known ? (uint8_t)l : 255);
+    if (c.logged) online.erase(c.user);
+    c.logged = c.joining = false;
+    c.closing = true;
+}
+
+void Server::finish_logins() {
+    bool ready = node.raft.is_ready();
+    for (auto& x : conns) {
+        Conn& c = x.second;
+        if (c.dead || c.closing) continue;
+        if (!ready) {
+            if (c.logged || c.joining) send_away(c);
+            continue;
+        }
+        if (!c.joining || eng.last_index() < c.join_after) continue;
+        Conn* old = online_conn(c.user);
+        if (old) {
+            flush(*old);
+            kill(*old);
+        }
+        c.joining = false;
+        c.logged = true;
+        online[c.user] = c.fd;
+        put_number(c.out, MSG_LOGIN_OK, eng.last_id(c.user));
+        parse(c);  // what it sent while it was waiting
+    }
 }
 
 void Server::run_batch() {
-    if (batch.empty() || disk_failed) return;
-    for (const Request& r : batch) node.propose(r);
+    for (const Request& r : batch) node.propose(r);  // does nothing if we do not lead
     batch.clear();
 
-    // Nobody may get a reply before save has finished.
     vector<Msg> msgs;
     node.begin(msgs);
+    if (links) links->send(msgs);
+    // Nobody may get a reply before save has finished.
     if (!node.save(msgs)) {
         disk_failed = true;
         return;
     }
+    if (links) links->send(msgs);
+
     Applied a;
     while (node.next(a)) {
         const Request& r = a.entry.r;
@@ -157,9 +209,18 @@ void Server::run_batch() {
             if (c) put_event(c->out, e);
         }
         Conn* c = online_conn(r.user);
-        if (c) put_number(c->out, MSG_DONE, r.id);
+        if (c) {
+            put_number(c->out, MSG_DONE, r.id);
+            c->waiting--;
+        }
     }
     if (!node.finish()) disk_failed = true;
+
+    if (links && node.raft.is_ready() && node.raft.term() != leader_term) {
+        leader_term = node.raft.term();
+        printf("This server is now the leader (term %llu).\n", (unsigned long long)leader_term);
+        fflush(stdout);
+    }
 }
 
 Server::Conn* Server::online_conn(uint32_t user) {
@@ -204,7 +265,7 @@ void Server::finish_round() {
             it = conns.erase(it);
             continue;
         }
-        bool reading = !c.closing && c.out.size() < PAUSE_OUT;
+        bool reading = !c.closing && !c.joining && c.out.size() < PAUSE_OUT && c.waiting < MAX_WAITING;
         bool writing = !c.out.empty();
         if (reading != c.reading || writing != c.writing) {
             poller.set(c.fd, reading, writing);

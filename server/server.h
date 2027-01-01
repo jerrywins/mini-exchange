@@ -2,20 +2,23 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "../engine/engine.h"
 #include "../raft/node.h"
 #include "accounts.h"
+#include "links.h"
 #include "message.h"
 #include "net.h"
 
 // The TCP gateway. Each round it:
 //   1. reads from every socket that has data and collects the requests,
-//   2. saves the whole batch to disk with one sync,
-//   3. gives it to the engine, in the order it arrived,
-//   4. sends the replies.
+//   2. gives them to Raft, which sends copies to the other servers,
+//   3. saves the whole batch to disk with one sync,
+//   4. gives the engine every request that most servers have saved,
+//   5. sends the replies.
 // While the disk is busy, new requests wait in the sockets and form the next batch. So
 // a slow disk makes the batches bigger, not the server slower.
 //
@@ -23,8 +26,10 @@
 
 class Server {
 public:
-    // `n` must be open already. For now it must be a group of one.
+    // `n` must be open already.
     Server(Engine& e, const Tokens& t, Node& n) : eng(e), tokens(t), node(n) {}
+    // Only for a group: also talk to the other servers. Call before start().
+    bool join(const Group& g, int me, uint64_t print, std::string& msg);
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
@@ -43,7 +48,10 @@ private:
     struct Conn {
         int fd = -1;
         bool logged = false;
+        bool joining = false;     // the login waits until everything before it is handled
+        uint64_t join_after = 0;  // that is, up to this position
         uint32_t user = 0;
+        int waiting = 0;  // requests without an answer
         std::string in;    // bytes not handled yet, always less than one message
         std::string out;   // bytes not sent yet, from out_at on
         size_t out_at = 0;
@@ -56,8 +64,12 @@ private:
 
     void read_from(Conn& c);
     bool handle(Conn& c, const Frame& f);
+    void parse(Conn& c);
     void login(Conn& c, uint32_t user, const std::string& token);
     void run_batch();
+    void finish_logins();
+    void send_away(Conn& c);
+    void count_ticks();
     void flush(Conn& c);
     void kill(Conn& c);
     Conn* online_conn(uint32_t user);
@@ -68,6 +80,11 @@ private:
     const Tokens& tokens;
     Node& node;
     Poller poller;
+    std::unique_ptr<Links> links;  // null for a single server
+    std::vector<Msg> mail;         // from the other servers
+    std::vector<int> alive;
+    Clock::time_point last_tick;
+    uint64_t leader_term = 0;      // last term in which we said who leads
     int listen_fd = -1;
     int my_port = 0;
     std::map<int, Conn> conns;       // by socket

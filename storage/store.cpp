@@ -5,28 +5,19 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "bytes.h"
+
 using namespace std;
 
 static const string BATCH_MARK = "MXB2";
 static const string SNAP_MARK = "MXS2";
 static const string VOTE_MARK = "MXV2";
 static const size_t BATCH_HEAD = 32;  // mark, checksum, body size, first, time, count
-static const size_t ENTRY_SIZE = 49;
 static const size_t SNAP_HEAD = 24;    // mark, checksum, position, term
 static const size_t VOTE_SIZE = 24;    // mark, checksum, term, vote
 static const size_t KEEP_SNAPS = 2;    // the older one is used if the newer one is damaged
 
 // ---- bytes ----
-
-static void put(string& out, uint64_t x, int n) {
-    for (int i = 0; i < n; i++) out.push_back((char)(x >> (8 * i)));
-}
-
-static uint64_t num(const char* p, int n) {
-    uint64_t x = 0;
-    for (int i = 0; i < n; i++) x |= (uint64_t)(uint8_t)p[i] << (8 * i);
-    return x;
-}
 
 struct CrcTable {
     uint32_t t[256];
@@ -50,7 +41,7 @@ static uint32_t crc(const char* p, size_t n, uint32_t c = 0) {
 // Mark and checksum in front of the bytes they protect.
 static string seal(const string& mark, const string& s) {
     string out = mark;
-    put(out, crc(s.data(), s.size()), 4);
+    put_num(out, crc(s.data(), s.size()), 4);
     return out + s;
 }
 
@@ -67,23 +58,11 @@ static string pack(uint64_t first, const vector<Entry>& entries) {
                       chrono::system_clock::now().time_since_epoch()).count();
     string s;
     s.reserve(BATCH_HEAD + entries.size() * ENTRY_SIZE);
-    put(s, entries.size() * ENTRY_SIZE, 4);
-    put(s, first, 8);
-    put(s, ms, 8);  // only for people to read
-    put(s, entries.size(), 4);
-    for (const Entry& e : entries) {
-        const Request& r = e.r;
-        put(s, e.term, 8);
-        put(s, r.kind, 1);
-        put(s, r.user, 4);
-        put(s, r.id, 8);
-        put(s, r.target, 8);
-        put(s, r.stock, 2);
-        put(s, r.side, 1);
-        put(s, r.type, 1);
-        put(s, (uint64_t)r.price, 8);
-        put(s, (uint64_t)r.qty, 8);
-    }
+    put_num(s, entries.size() * ENTRY_SIZE, 4);
+    put_num(s, first, 8);
+    put_num(s, ms, 8);  // only for people to read
+    put_num(s, entries.size(), 4);
+    for (const Entry& e : entries) put_entry(s, e);
     return seal(BATCH_MARK, s);
 }
 
@@ -91,28 +70,14 @@ static string pack(uint64_t first, const vector<Entry>& entries) {
 static bool unpack(const string& data, size_t at, Batch& b) {
     if (data.size() - at < BATCH_HEAD || data.compare(at, 4, BATCH_MARK) != 0) return false;
     const char* p = data.data() + at;
-    size_t body = num(p + 8, 4), n = num(p + 28, 4);
+    size_t body = get_num(p + 8, 4), n = get_num(p + 28, 4);
     if (body != n * ENTRY_SIZE || data.size() - at - BATCH_HEAD < body) return false;
-    if (crc(p + 8, BATCH_HEAD - 8 + body) != num(p + 4, 4)) return false;
-    b.first = num(p + 12, 8);
+    if (crc(p + 8, BATCH_HEAD - 8 + body) != get_num(p + 4, 4)) return false;
+    b.first = get_num(p + 12, 8);
     b.size = BATCH_HEAD + body;
     b.entries.clear();
     p += BATCH_HEAD;
-    for (size_t i = 0; i < n; i++, p += ENTRY_SIZE) {
-        Entry e;
-        Request& r = e.r;
-        e.term = num(p, 8);
-        r.kind = (uint8_t)num(p + 8, 1);
-        r.user = (uint32_t)num(p + 9, 4);
-        r.id = num(p + 13, 8);
-        r.target = num(p + 21, 8);
-        r.stock = (uint16_t)num(p + 29, 2);
-        r.side = (uint8_t)num(p + 31, 1);
-        r.type = (uint8_t)num(p + 32, 1);
-        r.price = (int64_t)num(p + 33, 8);
-        r.qty = (int64_t)num(p + 41, 8);
-        b.entries.push_back(e);
-    }
+    for (size_t i = 0; i < n; i++, p += ENTRY_SIZE) b.entries.push_back(get_entry(p));
     return true;
 }
 
@@ -232,18 +197,18 @@ bool Store::first_start(Engine& eng, string& msg) {
 bool Store::read_vote(Saved& s) {
     string d;
     if (!disk.read("vote", d) || d.size() != VOTE_SIZE || d.compare(0, 4, VOTE_MARK) != 0) return false;
-    if (num(d.data() + 4, 4) != crc(d.data() + 8, d.size() - 8)) return false;
-    s.term = num(d.data() + 8, 8);
-    s.vote = (int)(int64_t)num(d.data() + 16, 8);
+    if (get_num(d.data() + 4, 4) != crc(d.data() + 8, d.size() - 8)) return false;
+    s.term = get_num(d.data() + 8, 8);
+    s.vote = (int)(int64_t)get_num(d.data() + 16, 8);
     return true;
 }
 
 bool Store::read_snap(uint64_t n, Snap& s, string& data) {
     if (!disk.read(file_name("snap", n), data) || data.size() < SNAP_HEAD) return false;
-    if (data.compare(0, 4, SNAP_MARK) != 0 || num(data.data() + 8, 8) != n) return false;
-    if (num(data.data() + 4, 4) != crc(data.data() + 8, data.size() - 8)) return false;
+    if (data.compare(0, 4, SNAP_MARK) != 0 || get_num(data.data() + 8, 8) != n) return false;
+    if (get_num(data.data() + 4, 4) != crc(data.data() + 8, data.size() - 8)) return false;
     s.index = n;
-    s.term = num(data.data() + 16, 8);
+    s.term = get_num(data.data() + 16, 8);
     data.erase(0, SNAP_HEAD);
     return true;
 }
@@ -315,8 +280,8 @@ bool Store::read_log(LogFile& f, bool last, uint64_t snap, Tail& t, string& msg)
 
 bool Store::save_vote(uint64_t term, int vote) {
     string s;
-    put(s, term, 8);
-    put(s, (uint64_t)(int64_t)vote, 8);
+    put_num(s, term, 8);
+    put_num(s, (uint64_t)(int64_t)vote, 8);
     return disk.write_file("vote.tmp", seal(VOTE_MARK, s), vector<char>()) && disk.rename("vote.tmp", "vote") &&
            disk.sync_names();
 }
@@ -425,10 +390,10 @@ void Store::make_snapshot() {
 // Written under another name first, so a half-written snapshot is never used.
 void Store::write_snapshot() {
     string pos;
-    put(pos, buf_at.index, 8);
-    put(pos, buf_at.term, 8);
+    put_num(pos, buf_at.index, 8);
+    put_num(pos, buf_at.term, 8);
     string head = SNAP_MARK;
-    put(head, crc(buf.data(), buf.size(), crc(pos.data(), pos.size())), 4);
+    put_num(head, crc(buf.data(), buf.size(), crc(pos.data(), pos.size())), 4);
     head += pos;
     bool ok = disk.write_file("snap.tmp", head, buf) && disk.rename("snap.tmp", file_name("snap", buf_at.index)) &&
               disk.sync_names();

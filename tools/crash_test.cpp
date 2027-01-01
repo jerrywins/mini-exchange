@@ -12,34 +12,19 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <fstream>
-#include <map>
 #include <memory>
 #include <random>
 #include <string>
 #include <thread>
 
-#include "../client/client.h"
 #include "../server/accounts.h"
 #include "../raft/node.h"
+#include "careful_trader.h"
 
 using namespace std;
 
 const int USERS = 8;
-
-struct Trader {
-    uint32_t user = 0;
-    Client c;
-    uint64_t id = 0;                    // last id used
-    uint64_t sure = 0;                  // last confirmed id
-    deque<Request> waiting;             // sent, no reply yet
-    vector<Event> now;                  // events of the request being answered
-    map<uint64_t, vector<Event>> seen;  // confirmed replies, the newest 40
-    map<uint64_t, Request> sent;        // the requests they answer
-};
-
-static long confirmed = 0, trades = 0, compared = 0;
 
 static bool fail(const string& s) {
     printf("FAILED: %s\n", s.c_str());
@@ -63,89 +48,24 @@ static void kill_later(pid_t pid, long us) {
     kill(pid, SIGKILL);
 }
 
-static Request make(Trader& t, mt19937_64& rng) {
-    Request r;
-    r.id = ++t.id;
-    int k = (int)(rng() % 10);
-    if (k < 6) {
-        r.kind = NEW;
-        r.stock = (uint16_t)(rng() % 3);
-        r.side = (uint8_t)(rng() % 2);
-        r.type = rng() % 8 == 0 ? MARKET : LIMIT;
-        r.price = 9950 + (int64_t)(rng() % 101);
-        r.qty = 1 + (int64_t)(rng() % 20);
-    } else if (k < 9) {
-        r.kind = CANCEL;
-        r.target = r.id > 20 ? r.id - rng() % 20 : 1;
-    } else {
-        r.kind = BALANCE;
-    }
-    return r;
-}
-
-// Reads one whole answer. False if the connection is lost.
-static bool read_answer(Trader& t, uint64_t& id) {
-    Reply r;
-    while (t.c.read(r)) {
-        if (r.type == MSG_DONE) {
-            id = r.id;
-            return true;
-        }
-        if (r.type <= ORDER && r.e.req != 0) t.now.push_back(r.e);
-    }
-    return false;
-}
-
-static bool reconnect(Trader& t, int port) {
+static bool reconnect(CarefulTrader& t, int port) {
     string token = "token-" + to_string(t.user);
     if (!t.c.login("127.0.0.1", port, t.user, token)) return fail("cannot log in again");
-    if (t.c.last_id() < t.sure) {
-        return fail("user " + to_string(t.user) + " had request " + to_string(t.sure) + " confirmed, the server knows " +
-                    to_string(t.c.last_id()));
-    }
-    string all;
-    for (auto& x : t.sent) put_request(all, x.second);
-    if (!t.c.send(all)) return fail("cannot send");
-    for (auto& x : t.seen) {
-        uint64_t id = 0;
-        t.now.clear();
-        if (!read_answer(t, id) || id != x.first) return fail("no answer to an old request");
-        if (!(t.now == x.second)) return fail("different answer to confirmed request " + to_string(id));
-        compared++;
-    }
-    t.now.clear();
-    all.clear();
-    for (const Request& r : t.waiting) put_request(all, r);
-    return t.c.send(all) || fail("cannot send");
+    Outcome o = t.compare_and_resend();
+    return o == FINE || fail(o == WRONG ? t.problem : "the server stopped by itself");
 }
 
 // Trades until the server is gone. False only if an answer is wrong.
-static bool trade(vector<unique_ptr<Trader>>& all, mt19937_64& rng) {
+static bool trade(vector<unique_ptr<CarefulTrader>>& all, mt19937_64& rng) {
     while (true) {
         for (auto& t : all) {
-            string s;
-            while (t->waiting.size() < 20) {
-                t->waiting.push_back(make(*t, rng));
-                put_request(s, t->waiting.back());
-            }
-            if (!t->c.send(s)) return true;
+            if (t->send_more(rng) == LOST) return true;
         }
         for (auto& t : all) {
             for (int i = 0; i < 10; i++) {
-                uint64_t id = 0;
-                if (!read_answer(*t, id)) return true;
-                if (id != t->waiting.front().id) return fail("answers in the wrong order");
-                for (const Event& e : t->now) trades += e.kind == FILLED;
-                t->seen[id] = t->now;
-                t->sent[id] = t->waiting.front();
-                if (t->seen.size() > 40) {
-                    t->seen.erase(t->seen.begin());
-                    t->sent.erase(t->sent.begin());
-                }
-                t->now.clear();
-                t->sure = id;
-                t->waiting.pop_front();
-                confirmed++;
+                Outcome o = t->read_one();
+                if (o == WRONG) return fail(t->problem);
+                if (o == LOST) return true;
             }
         }
     }
@@ -162,7 +82,7 @@ static bool wait_until_up(pid_t pid, int port) {
     return fail("the server did not start in 10 seconds");
 }
 
-static bool run(const char* prog, const string& dir, int rounds, int port, vector<unique_ptr<Trader>>& all) {
+static bool run(const char* prog, const string& dir, int rounds, int port, vector<unique_ptr<CarefulTrader>>& all) {
     string acc = dir + "/accounts.txt", data = dir + "/data";
     mt19937_64 rng(random_device{}());
     int early = 0;
@@ -196,9 +116,10 @@ static bool run(const char* prog, const string& dir, int rounds, int port, vecto
         killer.join();
         waitpid(pid, nullptr, 0);
         if (!ok) return false;
+        long confirmed = 0;
         for (auto& t : all) {
             t->c.close();
-            t->now.clear();
+            confirmed += t->confirmed;
         }
         if (i % 100 == 0) {
             printf("  %d kills, %ld requests confirmed\n", i, confirmed);
@@ -217,10 +138,10 @@ int main(int argc, char** argv) {
     setenv("SNAP_EVERY", "3000", 0);  // take many snapshots, so kills hit them too
 
     ofstream acc(dir + "/accounts.txt");
-    vector<unique_ptr<Trader>> all;
+    vector<unique_ptr<CarefulTrader>> all;
     for (uint32_t u = 1; u <= USERS; u++) {
         acc << u << " token-" << u << " 1000000000 100000 100000 100000\n";
-        all.push_back(unique_ptr<Trader>(new Trader));
+        all.push_back(unique_ptr<CarefulTrader>(new CarefulTrader));
         all.back()->user = u;
     }
     acc.close();
@@ -236,7 +157,11 @@ int main(int argc, char** argv) {
     if (!node.settle()) return !fail("cannot write");
     vector<string> files;
     if (!disk.list(files) || files.size() > 9) return !fail("old files are not cleaned up");
+    long confirmed = 0, trades = 0, compared = 0;
     for (auto& t : all) {
+        confirmed += t->confirmed;
+        trades += t->fills;
+        compared += t->compared;
         if (eng.last_id(t->user) < t->sure) return !fail("a confirmed request is missing from the files");
     }
     printf("%ld requests confirmed, %ld fills, %ld old answers compared\n", confirmed, trades, compared);

@@ -1,13 +1,14 @@
 #include "client.h"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <thread>
 
 #include "../server/net.h"
 
@@ -16,34 +17,60 @@ using namespace std;
 bool Client::open(const string& host, int port) {
     close();
     signal(SIGPIPE, SIG_IGN);
-    sockaddr_in a = {};
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) return false;
-    sock = socket(AF_INET, SOCK_STREAM, 0);
+    sock = connect_to(host, port, 1000);
     if (sock < 0) return false;
-    if (connect(sock, (sockaddr*)&a, sizeof(a)) != 0) {
-        close();
-        return false;
-    }
-    set_nodelay(sock);
-    timeval t = {};
-    t.tv_sec = 10;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    set_patience(patience);
     return true;
 }
 
+void Client::set_patience(int ms) {
+    patience = ms;
+    if (sock < 0) return;
+    timeval t = {};
+    t.tv_sec = ms / 1000;
+    t.tv_usec = (ms % 1000) * 1000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+}
+
 bool Client::login(const string& host, int port, uint32_t user, const string& token) {
+    hint = -1;
+    bad_login = false;
     if (!open(host, port)) return false;
     string s;
     put_login(s, user, token);
     Reply r;
-    if (!send(s) || !read(r) || r.type != MSG_LOGIN_OK) {
-        close();
-        return false;
+    bool got = send(s) && read(r);
+    if (got && r.type == MSG_LOGIN_OK) {
+        last = r.id;
+        return true;
     }
-    last = r.id;
-    return true;
+    if (got && r.type == MSG_NOT_LEADER && r.id != 255) hint = (int)r.id;
+    if (got && r.type == MSG_LOGIN_BAD) bad_login = true;
+    close();
+    return false;
+}
+
+bool Client::login(const vector<Address>& group, int& guess, uint32_t user, const string& token, int ms) {
+    chrono::steady_clock::time_point end = chrono::steady_clock::now() + chrono::milliseconds(ms);
+    int n = (int)group.size();
+    int keep = patience;
+    patience = min(patience, 1000);  // a server that hangs must not hold us up
+    guess = guess >= 0 && guess < n ? guess : 0;
+    bool ok = false;
+    int tries = 0;
+    while (true) {
+        ok = login(group[guess].host, group[guess].port, user, token);
+        if (ok || bad_login) break;
+        tries++;
+        // Follow a hint, but not in circles.
+        if (hint >= 0 && hint < n && hint != guess && tries % (n + 1) != 0) guess = hint;
+        else guess = (guess + 1) % n;
+        // Checked last, so the next call starts with another server.
+        if (chrono::steady_clock::now() >= end) break;
+        if (tries % n == 0) this_thread::sleep_for(chrono::milliseconds(20));
+    }
+    set_patience(keep);
+    return ok;
 }
 
 void Client::close() {

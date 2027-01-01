@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <string>
 #include <vector>
 
 // The only file pair that differs between Linux and Mac.
@@ -30,6 +31,13 @@ private:
     [[maybe_unused]] int ep = -1;  // epoll only
     std::map<int, short> wants;    // poll only
 };
+
+// A listening socket, or -1 and a message.
+int listen_on(const std::string& host, int port, std::string& msg);
+// Starts a connection without waiting. It is ready when the socket can be written. -1 if not.
+int start_connect(const std::string& host, int port);
+// Connects and waits, but at most `ms`. -1 if not.
+int connect_to(const std::string& host, int port, int ms);
 
 bool set_nonblock(int fd);
 void set_nodelay(int fd);  // send small messages at once

@@ -26,7 +26,9 @@ enum MsgKind : uint8_t {
     VOTE_ANSWER = 2,
     APPEND = 3,         // also the heartbeat, when there are no entries
     APPEND_ANSWER = 4,  // also answers SNAP
-    SNAP = 5            // full state, for a server that is too far behind
+    SNAP = 5,           // full state, for a server that is too far behind
+    PRE_ASK = 6,        // "would you vote for me?" Changes nothing
+    PRE_ANSWER = 7
 };
 
 struct Msg {
@@ -69,6 +71,8 @@ public:
 
     void tick();
     void step(const Msg& m);
+    // Part of a long message from this server has arrived, so it is alive.
+    void hear(int from);
     // False if this server is not the leader.
     bool propose(const Request& r);
 
@@ -93,18 +97,23 @@ public:
     uint64_t committed() const { return commit; }
 
 private:
-    enum Role { FOLLOWER, CANDIDATE, LEADER };
+    enum Role { FOLLOWER, ASKING, CANDIDATE, LEADER };
 
     struct Peer {
         uint64_t next = 1;   // next entry to send
         uint64_t match = 0;  // last entry known to be saved there
         bool heard = false;  // since the last check
         int snap_wait = 0;   // ticks until a snapshot may be sent again
+        int silent = 0;      // ticks since its last answer
     };
 
     void follow(uint64_t new_term, int who);
     void set_term(uint64_t t);
+    void ask_first();
     void campaign();
+    bool complete(const Msg& m) const;
+    void on_pre_ask(const Msg& m);
+    void on_pre_answer(const Msg& m);
     void lead();
     void on_vote_ask(const Msg& m);
     void on_append(const Msg& m);

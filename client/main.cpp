@@ -99,16 +99,20 @@ static bool parse(const string& line, Request& r) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        printf("usage: client ADDRESS PORT USER TOKEN\nexample: client 127.0.0.1 9000 1 token-1\n");
+    vector<Address> group;
+    if (argc != 4 || !parse_addresses(argv[1], group)) {
+        printf("usage: client ADDRESS:PORT[,ADDRESS:PORT,...] USER TOKEN\n");
+        printf("example: client 127.0.0.1:9000 1 token-1\n");
         return 1;
     }
+    uint32_t user = (uint32_t)atoi(argv[2]);
+    int guess = 0;
     Client c;
-    if (!c.login(argv[1], atoi(argv[2]), (uint32_t)atoi(argv[3]), argv[4])) {
-        printf("Cannot log in. Is the server running, and are the user and token right?\n");
+    if (!c.login(group, guess, user, argv[3], 5000)) {
+        printf(c.refused() ? "Wrong user or token.\n" : "Cannot connect. Is the server running?\n");
         return 1;
     }
-    printf("Logged in as user %s.\n", argv[3]);
+    printf("Logged in as user %s.\n", argv[2]);
     help();
     uint64_t id = c.last_id();
     string typed;
@@ -127,8 +131,14 @@ int main(int argc, char** argv) {
         if (p[1].revents) {
             ssize_t n = recv(c.fd(), tmp, sizeof(tmp), 0);
             if (n <= 0) {
-                printf("The server closed the connection.\n");
-                return 1;
+                printf("  (connection lost, looking for the leader)\n");
+                fflush(stdout);
+                if (!c.login(group, guess, user, argv[3], 10000)) {
+                    printf("No server answers.\n");
+                    return 1;
+                }
+                printf("  (connected again. Use status to see fills you may have missed)\n");
+                continue;
             }
             c.in.append(tmp, (size_t)n);
             Reply r;
@@ -153,8 +163,16 @@ int main(int argc, char** argv) {
                 }
                 r.id = ++id;
                 vector<Event> ev;
-                if (!c.ask(r, ev)) {
-                    printf("Lost the connection. Order %llu may or may not have gone through.\n",
+                bool ok = c.ask(r, ev);
+                for (int k = 0; k < 5 && !ok; k++) {
+                    // Send it again with the same id. If it went through before, the
+                    // server gives the first answer again and does nothing else.
+                    printf("  (connection lost, looking for the leader)\n");
+                    fflush(stdout);
+                    ok = c.login(group, guess, user, argv[3], 10000) && c.ask(r, ev);
+                }
+                if (!ok) {
+                    printf("No server answers. Request %llu may or may not have gone through.\n",
                            (unsigned long long)r.id);
                     return 1;
                 }
